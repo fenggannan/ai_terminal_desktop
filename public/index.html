@@ -1,0 +1,121 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="csrf-token" content="__CSRF_TOKEN__">
+<title>ai_terminal</title>
+<link rel="icon" type="image/svg+xml" href="/brand.svg">
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<div class="layout">
+  <aside class="sidebar" id="sidebar">
+    <div class="brand">
+      <img class="brand-icon" src="/brand.svg" alt="ai_terminal">
+      <span class="brand-name">ai_terminal</span>
+    </div>
+    <button class="new-session" id="btn-newsession" type="button">＋ 新会话</button>
+    <div class="ws-head">
+      <span>工作区</span>
+      <button class="ws-add" id="btn-add-ws" type="button" title="添加工作区">＋</button>
+    </div>
+    <ul class="ws-list" id="ws-list"></ul>
+    <ul class="session-list" id="session-list"></ul>
+    <div class="sidebar-bottom">
+      <button class="side-item" id="btn-settings" type="button">⚙ 设置</button>
+    </div>
+  </aside>
+  <div class="main-col">
+    <header class="toolbar">
+      <label class="field">供应商
+        <select id="provider"></select>
+      </label>
+      <label class="check"><input type="checkbox" id="think" checked>深度思考</label>
+      <button id="btn-clear" type="button">清空记忆</button>
+    </header>
+
+    <section class="welcome" id="welcome" hidden>
+      <div class="welcome-inner">
+        <div class="welcome-hero">
+          <img class="welcome-logo" src="/brand.svg" alt="">
+          <h1>ai_terminal</h1>
+          <p>选好工作区、供应商和模型，再开始第一句话</p>
+        </div>
+        <div class="welcome-card">
+          <div class="welcome-selects">
+            <select id="w-workspace" title="工作区"></select>
+            <select id="w-permission" title="权限"></select>
+          </div>
+          <div class="welcome-note" id="w-note" hidden></div>
+          <textarea id="w-input" rows="2" placeholder="输入第一句话，回车开始聊天"></textarea>
+          <div class="welcome-foot">
+            <span class="welcome-hint">Enter 发送 · Shift+Enter 换行</span>
+            <div class="welcome-picks">
+              <select id="w-provider" title="供应商"></select>
+              <select id="w-model" title="模型"></select>
+            </div>
+            <button id="w-send" type="button">开始聊天 ↑</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <main id="chat" class="chat"></main>
+
+    <footer class="composer">
+      <div class="composer-card" id="composer-card">
+        <div class="attach-list" id="attach-list" hidden></div>
+        <textarea id="input" rows="2" placeholder="输入消息，回车发送，Shift+回车换行；可粘贴或拖入图片"></textarea>
+        <div class="composer-row">
+          <button class="round-btn" id="btn-attach" type="button" title="添加图片">＋</button>
+          <input id="att-file" type="file" accept="image/*" multiple hidden>
+          <select class="permission-sel" id="permission" title="权限限制">
+            <option value="readonly">仅可查看</option>
+            <option value="workspace" selected>工作区内修改</option>
+            <option value="full">完全权限</option>
+          </select>
+          <span class="spacer"></span>
+          <select class="model-inp" id="model" title="选择模型"></select>
+          <button class="round-btn send-btn" id="btn-send" type="button" title="发送">↑</button>
+          <button class="round-btn stop-btn" id="btn-stop" type="button" title="停止生成" disabled hidden>■</button>
+        </div>
+      </div>
+    </footer>
+    <div id="status" class="status"></div>
+  </div>
+</div>
+
+<dialog id="settings" class="settings">
+  <div class="settings-head">
+    <h3>设置 · 供应商管理</h3>
+    <button class="dlg-close" id="btn-close-settings" type="button" title="关闭">×</button>
+  </div>
+  <div class="settings-body">
+    <aside class="settings-list">
+      <div>供应商列表：</div>
+      <ul id="provider-list"></ul>
+      <button id="btn-add" type="button">添加供应商</button>
+      <button id="btn-del" type="button">删除选中</button>
+    </aside>
+    <div class="settings-form">
+      <label>供应商名称<input id="f-name" type="text" spellcheck="false"></label>
+      <label>接口地址<input id="f-base" type="text" spellcheck="false" placeholder="https://…/v1"></label>
+      <label>API Key
+        <span class="key-wrap">
+          <input id="f-key" type="password" spellcheck="false" autocomplete="off">
+          <button id="btn-showkey" type="button">显示</button>
+        </span>
+      </label>
+      <label>模型列表（每行一个，也可在主界面直接手输）<textarea id="f-models" rows="7" spellcheck="false"></textarea></label>
+      <div class="tip">接口地址填 OpenAI 兼容接口，例如 https://open.bigmodel.cn/api/paas/v4</div>
+    </div>
+  </div>
+  <div class="settings-foot">
+    <button id="btn-save-settings" type="button">保存并关闭</button>
+  </div>
+</dialog>
+
+<script src="/app.js"></script>
+</body>
+</html>
