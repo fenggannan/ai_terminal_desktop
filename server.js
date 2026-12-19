@@ -1,0 +1,1569 @@
+// AI 助手 · 网页版服务端
+// 运行：node server.js（或双击同目录的「启动.bat」），启动后会自动打开浏览器
+// 只使用 Node 自带模块，不需要 npm install
+'use strict';
+
+const http = require('http');
+const https = require('https');
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
+const { spawn, spawnSync } = require('child_process');
+
+const ROOT = __dirname;                  // ai_web 目录
+const PROJECT_DIR = path.dirname(ROOT);  // 上一层目录：ai_gui.pyw 和配置文件都在这里
+const PUBLIC_DIR = path.join(ROOT, 'public');
+const CONTENT_TYPES = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.svg': 'image/svg+xml',
+};
+const SSE_HEADERS = {
+  'Content-Type': 'text/event-stream; charset=utf-8',
+  'Cache-Control': 'no-cache',
+  Connection: 'keep-alive',
+  'X-Accel-Buffering': 'no',
+};
+// 文件卡片：预览/下载时按扩展名决定类型；没列到的一律按二进制流（浏览器会直接下载）
+const FILE_TYPES = {
+  '.html': 'text/html; charset=utf-8',
+  '.htm': 'text/html; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.mjs': 'application/javascript; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.txt': 'text/plain; charset=utf-8',
+  '.md': 'text/plain; charset=utf-8',
+  '.csv': 'text/csv; charset=utf-8',
+  '.log': 'text/plain; charset=utf-8',
+  '.xml': 'text/xml; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.gif': 'image/gif',
+  '.webp': 'image/webp',
+  '.bmp': 'image/bmp',
+  '.ico': 'image/x-icon',
+  '.pdf': 'application/pdf',
+  '.mp3': 'audio/mpeg',
+  '.wav': 'audio/wav',
+  '.ogg': 'audio/ogg',
+  '.mp4': 'video/mp4',
+  '.webm': 'video/webm',
+};
+// 回合结束时补扫工作区，跳过这些文件夹（太大且不会是AI产出）
+const SKIP_DIRS = new Set(['node_modules', '.git', '__pycache__', '.venv', 'venv', 'dist', 'build']);
+const MAX_FILE_SCAN = 4000;   // 补扫时最多看多少个目录项
+const MAX_FILE_DEPTH = 6;     // 补扫时最多进多少层文件夹
+const MAX_BODY = 64 * 1024 * 1024;  // 请求体上限 64MB（要携带base64图片）
+const MAX_IMAGE_DATA = 8 * 1024 * 1024;  // 单张图片的data URL上限
+const MAX_HISTORY = 200;            // 单次最多携带的历史消息条数
+
+// 访问失败自动重试（规则与 ai_gui.pyw 一致）
+const MAX_RETRIES = 5;          // 首次失败后最多重试几次
+const RETRY_WAIT = 10;          // 每次重试前等待的秒数
+const RETRY_STATUS = new Set([408, 421, 429, 500, 502, 503, 504]);  // 值得重试的HTTP状态码；其余4xx重试也没用
+const FIRST_BYTE_TIMEOUT = 60;  // 服务器连续多少秒不回任何数据就按失败处理
+const MAX_TOOL_ROUNDS = 20;     // 一次提问里最多允许多少轮工具调用
+
+const DEFAULTS = {
+  port: 8765,
+  maxRetries: MAX_RETRIES,
+  retryWait: RETRY_WAIT,
+  firstByteTimeout: FIRST_BYTE_TIMEOUT,
+  openBrowser: false,
+};
+
+// ==================== 配置（与 ai_gui.pyw 共用 ai_gui_config.json） ====================
+
+// 权限限制：readonly 仅可查看 / workspace 工作区内修改 / full 完全权限
+const PERMISSIONS = new Set(['readonly', 'workspace', 'full']);
+function normalizePermission(v) {
+  return PERMISSIONS.has(v) ? v : 'workspace';
+}
+
+function normProvider(p) {
+  p = p || {};
+  return {
+    name: String(p.name || ''),
+    base: String(p.base || ''),
+    key: String(p.key || ''),
+    models: Array.isArray(p.models) ? p.models.map(String) : [],
+  };
+}
+
+// 旧版命令行配置 ai_terminal_config.txt：只在还没有 JSON 配置时迁移一次
+function migrateLegacy(file) {
+  let text = '';
+  try {
+    text = fs.readFileSync(file, 'utf8');
+  } catch (err) {
+    return [];
+  }
+  const kv = {};
+  for (const raw of text.split(/\r?\n/)) {
+    const line = raw.trim();
+    const i = line.indexOf('=');
+    if (i > 0) kv[line.slice(0, i)] = line.slice(i + 1);
+  }
+  const cur = kv.current_model || '';
+  const providers = [];
+  if (kv.glm_base && kv.glm_key) {
+    const models = ['glm-4-flash', 'glm-4-plus'];
+    if (cur.startsWith('glm-') && !models.includes(cur)) models.unshift(cur);
+    providers.push({ name: '智谱GLM', base: kv.glm_base, key: kv.glm_key, models: models });
+  }
+  if (kv.kimi_key) {
+    const models = ['kimi-k2.6'];
+    if (/^(kimi|moonshot)-/.test(cur) && !models.includes(cur)) models.unshift(cur);
+    providers.push({ name: 'Kimi', base: 'https://api.moonshot.cn/v1', key: kv.kimi_key, models: models });
+  }
+  return providers;
+}
+
+function loadConfig(app) {
+  const file = app.opt.configPath;
+  let exists = false;
+  try {
+    exists = fs.existsSync(file);
+  } catch (err) {
+    exists = false;
+  }
+  if (exists) {
+    let data = null;
+    try {
+      data = JSON.parse(fs.readFileSync(file, 'utf8'));
+    } catch (err) {
+      data = null;
+    }
+    if (data && Array.isArray(data.providers)) {
+      const currentWs = (typeof data.workspace === 'string' && data.workspace.trim())
+        ? data.workspace.trim()
+        : PROJECT_DIR;
+      let workspaces = normalizeWorkspaceList(data.workspaces, currentWs);
+      if (!workspaces.length) workspaces = normalizeWorkspaceList([PROJECT_DIR]);
+      if (!workspaces.length) workspaces = [PROJECT_DIR];
+      const current = workspaces.find((w) => wsKey(w) === wsKey(currentWs)) || workspaces[0];
+      app.config = {
+        current_provider: String(data.current_provider || ''),
+        current_model: String(data.current_model || ''),
+        providers: data.providers.map(normProvider),
+        permission: normalizePermission(data.permission),
+        workspace: current,
+        workspaces: workspaces,
+      };
+      return;
+    }
+    // 文件在但读不懂：先备份再重建，避免把原来存的key弄丢
+    try {
+      fs.copyFileSync(file, file + '.损坏备份');
+    } catch (err) {
+      // 备份失败也不影响继续
+    }
+  }
+  const providers = migrateLegacy(app.opt.legacyPath);
+  if (!providers.length) return;
+  app.config = {
+    current_provider: providers[0].name,
+    current_model: providers[0].models[0] || '',
+    providers: providers,
+    permission: 'workspace',
+    workspace: PROJECT_DIR,
+    workspaces: [PROJECT_DIR],
+  };
+  saveConfig(app);
+}
+
+function saveConfig(app) {
+  const file = app.opt.configPath;
+  const tmp = file + '.tmp';
+  fs.writeFileSync(tmp, JSON.stringify(app.config, null, 2), 'utf8');
+  fs.renameSync(tmp, file);
+}
+
+// 发给页面的配置里绝不带完整key，只给“是否已设置”和尾号提示
+function maskKey(key) {
+  return key ? '****' + key.slice(-4) : '';
+}
+
+function publicConfig(app) {
+  return {
+    current_provider: app.config.current_provider,
+    current_model: app.config.current_model,
+    permission: normalizePermission(app.config.permission),
+    workspace: app.config.workspace,
+    workspaces: (app.config.workspaces || []).map(workspaceEntry),
+    providers: app.config.providers.map((p, index) => ({
+      name: p.name,
+      base: p.base,
+      models: p.models.slice(),
+      keySet: !!p.key,
+      keyHint: maskKey(p.key),
+      origIndex: index,
+    })),
+  };
+}
+
+function workspaceEntry(p) {
+  return { path: p, name: path.basename(p) || p };
+}
+
+// 工作区去重键：去掉尾部斜杠 + 小写（Windows 大小写不敏感）
+function wsKey(p) {
+  return String(p || '').replace(/[\\/]+$/, '').toLowerCase();
+}
+
+function isDirPath(p) {
+  try {
+    return fs.statSync(p).isDirectory();
+  } catch (err) {
+    return false;
+  }
+}
+
+// 工作区列表统一成规范化的绝对路径数组；不存在的目录、相对路径直接丢弃
+function normalizeWorkspaceList(list, fallback) {
+  const out = [];
+  const seen = new Set();
+  const add = (p) => {
+    if (typeof p !== 'string' || !p.trim()) return;
+    const text = p.trim().replace(/^"|"$/g, '');
+    if (!path.isAbsolute(text)) return;
+    const abs = path.resolve(text);
+    if (!isDirPath(abs)) return;
+    const key = wsKey(abs);
+    if (seen.has(key)) return;
+    seen.add(key);
+    out.push(abs);
+  };
+  if (Array.isArray(list)) {
+    for (const w of list) add(typeof w === 'string' ? w : (w && w.path));
+  }
+  add(fallback);
+  return out;
+}
+
+// ==================== 基础工具 ====================
+
+function sendJson(res, status, obj) {
+  if (res.writableEnded || res.destroyed) return;
+  try {
+    res.writeHead(status, {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Cache-Control': 'no-store',
+    });
+    res.end(JSON.stringify(obj));
+  } catch (err) {
+    // 连接已断开时忽略
+  }
+}
+
+function readBody(req, limit) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0;
+    let over = false;
+    req.on('data', (chunk) => {
+      if (over) return;
+      size += chunk.length;
+      if (size > limit) {
+        over = true;
+        chunks.length = 0;
+        reject(Object.assign(new Error('请求体过大'), { status: 413 }));
+        // 不能直接 destroy，否则客户端只看到 fetch failed，收不到 413
+        req.resume();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => {
+      if (!over) resolve(Buffer.concat(chunks).toString('utf8'));
+    });
+    req.on('error', reject);
+  });
+}
+
+async function readJson(req) {
+  const text = await readBody(req, MAX_BODY);
+  try {
+    const data = JSON.parse(text || '{}');
+    return data && typeof data === 'object' ? data : {};
+  } catch (err) {
+    throw Object.assign(new Error('请求不是合法的JSON'), { status: 400 });
+  }
+}
+
+function shortErr(e) {
+  let text = e && e.message ? String(e.message) : String(e);
+  text = text.replace(/\s+/g, ' ').trim().slice(0, 120);
+  return text.length >= 120 ? text + '…' : text;
+}
+
+// HTTP错误：把接口返回的错误信息（一般是 {"error":{"message":...}}）整理成一句话
+function httpError(status, text) {
+  let detail = '';
+  try {
+    const parsed = JSON.parse(text);
+    detail = (parsed.error && (parsed.error.message || parsed.error.code || parsed.error))
+      || parsed.message || '';
+  } catch (err) {
+    detail = text || '';
+  }
+  if (typeof detail !== 'string') detail = JSON.stringify(detail);
+  detail = String(detail).trim().replace(/\s+/g, ' ').slice(0, 300);
+  const err = new Error(detail ? 'HTTP ' + status + '：' + detail : 'HTTP ' + status);
+  err.status = status;
+  return err;
+}
+
+function makeAbort() {
+  const ctl = { aborted: false, cbs: [] };
+  ctl.on = (fn) => { ctl.cbs.push(fn); };
+  ctl.abort = () => {
+    if (ctl.aborted) return;
+    ctl.aborted = true;
+    for (const fn of ctl.cbs) {
+      try {
+        fn();
+      } catch (err) {
+        // 忽略回调里的异常
+      }
+    }
+  };
+  return ctl;
+}
+
+// 等待ms毫秒；期间若被取消则提前结束。返回true表示被取消
+function sleepUnlessAborted(ms, ctl) {
+  return new Promise((resolve) => {
+    const start = Date.now();
+    const timer = setInterval(() => {
+      if (ctl.aborted || Date.now() - start >= ms) {
+        clearInterval(timer);
+        resolve(ctl.aborted);
+      }
+    }, 200);
+  });
+}
+
+function pushEvent(app, ev) {
+  for (const client of app.events) {
+    try {
+      client.write('data: ' + JSON.stringify(ev) + '\n\n');
+    } catch (err) {
+      // 某个页面断开了不影响其它页面
+    }
+  }
+}
+
+function readLimited(stream, limit) {
+  return new Promise((resolve, reject) => {
+    let data = '';
+    stream.setEncoding('utf8');
+    stream.on('data', (chunk) => {
+      if (data.length < limit) data += chunk;
+    });
+    stream.on('end', () => resolve(data.slice(0, limit)));
+    stream.on('error', reject);
+  });
+}
+
+// ==================== 调用AI接口 ====================
+
+function handleLine(rawLine, send, collect) {
+  const line = rawLine.trim();
+  if (!line.startsWith('data:')) return;           // 冒号开头的保活注释等一律忽略
+  const data = line.slice(5).trim();
+  if (!data || data === '[DONE]') return;
+  let obj;
+  try {
+    obj = JSON.parse(data);
+  } catch (err) {
+    return;
+  }
+  const choice = obj && obj.choices && obj.choices[0];
+  const delta = choice && choice.delta;
+  if (!delta) return;
+  if (delta.reasoning_content) send({ type: 'think', text: String(delta.reasoning_content) });
+  if (delta.content) {
+    send({ type: 'answer', text: String(delta.content) });
+    if (collect) collect.text += String(delta.content);
+  }
+  if (Array.isArray(delta.tool_calls) && collect) {
+    // 工具调用是分片流式发来的：按 index 把 name 和 arguments 拼起来
+    for (const tc of delta.tool_calls) {
+      if (!tc) continue;
+      const idx = Number.isInteger(tc.index) ? tc.index : 0;
+      const slot = collect.toolCalls[idx] = collect.toolCalls[idx] || { id: '', name: '', argsRaw: '' };
+      if (tc.id) slot.id = String(tc.id);
+      const fn = tc.function || {};
+      if (fn.name) slot.name = String(fn.name);
+      if (typeof fn.arguments === 'string') slot.argsRaw += fn.arguments;
+    }
+  }
+}
+
+// 向AI接口发一次流式请求。正常结束 resolve；失败 reject（带 status 的HTTP错误，或网络异常）
+function streamOnce(app, provider, payload, send, ctl, collect) {
+  const firstByteTimeout = app.opt.firstByteTimeout;
+  return new Promise((resolve, reject) => {
+    let url;
+    try {
+      url = new URL(String(provider.base).replace(/\/+$/, '') + '/chat/completions');
+    } catch (err) {
+      reject(new Error('接口地址格式不正确'));
+      return;
+    }
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+      reject(new Error('接口地址只支持 http/https'));
+      return;
+    }
+    const transport = url.protocol === 'http:' ? http : https;
+    const body = JSON.stringify(payload);
+    let settled = false;
+    let sawResponse = false;   // 是否已经收到响应头：收到后中途失败算“连接中断”，不重试
+    const settle = (fn, arg) => {
+      if (settled) return;
+      settled = true;
+      fn(arg);
+    };
+    const started = (err) => {
+      // 已经开始输出后才断的，重试会把半截回答重发一遍，所以不重试
+      err.afterStart = true;
+      return err;
+    };
+
+    const req = transport.request(url, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer ' + provider.key,
+        'Content-Length': Buffer.byteLength(body),
+        Accept: 'text/event-stream',
+      },
+    }, (up) => {
+      sawResponse = true;
+      req.setTimeout(0);  // 已经连上，撤销“首字节超时”
+      const status = up.statusCode || 0;
+      if (status < 200 || status >= 300) {
+        readLimited(up, 64 * 1024).then(
+          (text) => settle(reject, httpError(status, text)),
+          () => settle(reject, httpError(status, ''))
+        );
+        return;
+      }
+      up.setEncoding('utf8');
+      let buffer = '';
+      let stallTimer = null;
+      const armStall = () => {
+        clearTimeout(stallTimer);
+        stallTimer = setTimeout(() => up.destroy(new Error('服务器超时未响应')), firstByteTimeout * 1000);
+      };
+      const finish = () => {
+        clearTimeout(stallTimer);
+        if (up.complete) settle(resolve);
+        else settle(reject, started(new Error('连接中断')));
+      };
+      armStall();  // 响应头到了但迟迟不来数据，也要判超时
+      up.on('data', (chunk) => {
+        armStall();  // 每收到一段数据就重新计时
+        buffer += chunk;
+        let idx;
+        while ((idx = buffer.indexOf('\n')) >= 0) {
+          const line = buffer.slice(0, idx);
+          buffer = buffer.slice(idx + 1);
+          handleLine(line, send, collect);
+        }
+      });
+      up.on('end', () => {
+        if (buffer.trim()) handleLine(buffer, send, collect);
+        finish();
+      });
+      up.on('close', finish);
+      up.on('error', (err) => {
+        clearTimeout(stallTimer);
+        if (ctl.aborted) settle(resolve);
+        else settle(reject, started(err));
+      });
+    });
+    // 连接阶段：连续firstByteTimeout秒收不到任何数据就按失败处理
+    req.setTimeout(firstByteTimeout * 1000, () => req.destroy(new Error('服务器超时未响应')));
+    req.on('error', (err) => {
+      if (ctl.aborted) settle(resolve);
+      else settle(reject, sawResponse ? started(err) : err);
+    });
+    ctl.on(() => req.destroy(new Error('aborted')));
+    req.end(body);
+  });
+}
+
+// 消息内容清洗：允许纯文本，或 OpenAI 视觉格式的 [text, image_url(data:图片)] 片段；
+// 其它来源的URL一律丢弃（不让页面通过服务端去访问任意网址）
+function sanitizeContent(content) {
+  if (typeof content === 'string') return content;
+  if (!Array.isArray(content)) return null;
+  const parts = [];
+  let imageCount = 0;
+  for (const part of content.slice(0, 12)) {
+    if (!part || typeof part !== 'object') continue;
+    if (part.type === 'text' && typeof part.text === 'string') {
+      parts.push({ type: 'text', text: part.text });
+    } else if (part.type === 'image_url') {
+      const url = part.image_url && typeof part.image_url.url === 'string' ? part.image_url.url : '';
+      if (url.startsWith('data:image/') && url.length <= MAX_IMAGE_DATA && imageCount < 4) {
+        imageCount++;
+        parts.push({ type: 'image_url', image_url: { url: url } });
+      }
+    }
+  }
+  return parts.length ? parts : null;
+}
+
+// ==================== AI 工具（Function Calling） ====================
+
+function buildSystemPrompt(app, permission, workspace) {
+  const labels = {
+    readonly: '仅可查看（只能用 list_directory / read_file 看文件，不能写文件、不能运行命令）',
+    workspace: '工作区内修改（文件操作限在工作区里；run_command 在工作区里执行）',
+    full: '完全权限（文件操作不限路径；run_command 在工作区里执行）',
+  };
+  return [
+    app.systemPrompt,
+    '',
+    '【环境】',
+    '工作区文件夹：' + workspace,
+    '当前权限：' + (labels[permission] || labels.workspace),
+  ].join('\n');
+}
+
+function buildTools(permission, workspace) {
+  const tools = [];
+  tools.push({
+    type: 'function',
+    function: {
+      name: 'list_directory',
+      description: '列出一个文件夹里的文件。工作区：' + workspace,
+      parameters: { type: 'object', properties: { path: { type: 'string', description: '文件夹路径（相对工作区，默认工作区本身）' } } },
+    },
+  });
+  tools.push({
+    type: 'function',
+    function: {
+      name: 'read_file',
+      description: '读取一个文本文件的内容',
+      parameters: {
+        type: 'object',
+        properties: {
+          path: { type: 'string', description: '文件路径（相对工作区或完整路径）' },
+          max_length: { type: 'number', description: '最多读多少字符，默认 20000' },
+        },
+        required: ['path'],
+      },
+    },
+  });
+  tools.push({
+    type: 'function',
+    function: {
+      name: 'show_file',
+      description: '把一个文件以“文件卡片”的形式发给用户，用户可以直接打开预览或下载。'
+        + '当用户要求“把文件发给我”“再给一次文件”“打开看看”时调用这个工具，不要只回复路径。'
+        + '你刚用 write_file 写好的文件会在回答结束后自动附上卡片，不需要再调用本工具。',
+      parameters: {
+        type: 'object',
+        properties: {
+          path: { type: 'string', description: '文件路径（相对工作区或完整路径）' },
+        },
+        required: ['path'],
+      },
+    },
+  });
+  if (permission !== 'readonly') {
+    tools.push({
+      type: 'function',
+      function: {
+        name: 'write_file',
+        description: '把一个文本文件写到磁盘（会覆盖原内容）。可以写任何类型的文本文件：.py、.html、.css、.js、.txt、.md、.json、.csv 等',
+        parameters: {
+          type: 'object',
+          properties: {
+            path: { type: 'string', description: '文件路径' },
+            content: { type: 'string', description: '要写入的文本内容' },
+          },
+          required: ['path', 'content'],
+        },
+      },
+    });
+    tools.push({
+      type: 'function',
+      function: {
+        name: 'run_command',
+        description: '在工作区里执行一条终端命令（Windows 的 cmd 命令），返回命令输出',
+        parameters: {
+          type: 'object',
+          properties: {
+            command: { type: 'string', description: '要执行的命令行，例如 dir 或 python a.py' },
+            timeout: { type: 'number', description: '最长等多少秒，默认 30，最多 120' },
+          },
+          required: ['command'],
+        },
+      },
+    });
+  }
+  return tools;
+}
+
+function withinWorkspace(root, p) {
+  const a = String(p).toLowerCase();
+  const r = String(root).toLowerCase();
+  return a === r || a.startsWith(r + path.sep);
+}
+
+function resolveToolPath(workspace, p) {
+  p = String(p === undefined || p === null ? '' : p).trim();
+  if (!p) return workspace;
+  return path.isAbsolute(p) ? path.normalize(p) : path.normalize(path.join(workspace, p));
+}
+
+function runShellCommand(command, cwd, timeoutSec, ctl) {
+  return new Promise((resolve) => {
+    let child;
+    try {
+      child = spawn('cmd', ['/c', command], {
+        cwd: cwd,
+        windowsHide: true,
+        stdio: ['ignore', 'pipe', 'pipe'],
+        env: Object.assign({}, process.env),
+      });
+    } catch (err) {
+      return resolve('【工具错误】无法启动命令：' + err.message);
+    }
+    let out = '';
+    let errOut = '';
+    let done = false;
+    let timer = null;
+    const finish = (extra) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      let text = (out + (errOut ? '\n--- STDERR ---\n' + errOut.slice(0, 4000) : '')).trim();
+      if (text.length > 4000) text = text.slice(0, 4000) + '\n…（输出过长已截断）';
+      if (!text) text = '（没有输出）' + (extra ? '\n' + extra : '');
+      resolve(text);
+    };
+    child.stdout.setEncoding('utf8');
+    child.stderr.setEncoding('utf8');
+    child.stdout.on('data', (c) => { out += c; });
+    child.stderr.on('data', (c) => { errOut += c; });
+    child.on('close', (codeNum) => finish('退出码：' + codeNum));
+    child.on('error', (e) => finish('启动命令失败：' + e.message));
+    timer = setTimeout(() => {
+      try { child.kill(); } catch (_) { /* 忽略 */ }
+      finish('（超时 ' + timeoutSec + ' 秒，已终止）');
+    }, timeoutSec * 1000);
+    if (ctl && typeof ctl.on === 'function') {
+      ctl.on(() => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        try { child.kill(); } catch (err) { /* 忽略 */ }
+        resolve('（已停止）');
+      });
+    }
+  });
+}
+
+async function executeTool(name, rawArgs, ctx) {
+  let args = {};
+  try {
+    args = JSON.parse(rawArgs || '{}') || {};
+  } catch (err) {
+    return '【工具错误】参数不是合法的JSON：' + String(rawArgs || '').slice(0, 200);
+  }
+  const permission = ctx.permission;
+  const workspace = ctx.workspace;
+  if (name === 'list_directory') {
+    const dir = resolveToolPath(workspace, args.path);
+    if (permission !== 'full' && !withinWorkspace(workspace, dir)) {
+      return '【权限拦截】只能查看工作区里的文件夹：' + workspace;
+    }
+    try {
+      const list = Array.from(fs.readdirSync(dir)).map(String).slice(0, 200);
+      return '文件夹：' + dir + '\n' + (list.length ? list.join('\n') : '（空）');
+    } catch (err) {
+      return '【工具错误】无法读取文件夹：' + dir + '（' + err.message + '）';
+    }
+  }
+  if (name === 'read_file') {
+    const file = resolveToolPath(workspace, args.path);
+    if (permission !== 'full' && !withinWorkspace(workspace, file)) {
+      return '【权限拦截】只能读取工作区里的文件：' + workspace;
+    }
+    try {
+      const max = Math.min(60000, Math.max(1000, Number(args.max_length) || 20000));
+      const text = fs.readFileSync(file, 'utf8');
+      return text.length > max ? text.slice(0, max) + '\n…（内容过长已截断）' : text;
+    } catch (err) {
+      return '【工具错误】无法读取文件：' + file + '（' + err.message + '）';
+    }
+  }
+  if (name === 'write_file') {
+    if (permission === 'readonly') return '【权限拦截】当前权限为仅可查看，不能写文件';
+    const file = resolveToolPath(workspace, args.path);
+    if (permission !== 'full' && !withinWorkspace(workspace, file)) {
+      return '【权限拦截】只能在工作区里写文件：' + workspace;
+    }
+    try {
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      const content = String(args.content === undefined ? '' : args.content);
+      fs.writeFileSync(file, content, 'utf8');
+      if (ctx.files) ctx.files.set(file, true);   // 记下来，回答结束后附上文件卡片
+      return '已写入：' + file + '（' + content.length + ' 字符）';
+    } catch (err) {
+      return '【工具错误】写入失败：' + err.message;
+    }
+  }
+  if (name === 'show_file') {
+    const file = resolveToolPath(workspace, args.path);
+    if (permission !== 'full' && !withinWorkspace(workspace, file)) {
+      return '【权限拦截】只能发送工作区里的文件：' + workspace;
+    }
+    let st = null;
+    try {
+      st = fs.statSync(file);
+    } catch (err) {
+      st = null;
+    }
+    if (!st || !st.isFile()) return '【工具错误】文件不存在：' + file;
+    if (ctx.files) ctx.files.set(file, true);
+    return '已把文件发给用户：' + file;
+  }
+  if (name === 'run_command') {
+    if (permission === 'readonly') return '【权限拦截】当前权限为仅可查看，不能运行命令';
+    const command = String(args.command || '').trim();
+    if (!command) return '【工具错误】缺少 command 参数';
+    const limit = Math.min(120, Math.max(1, Number(args.timeout) || 30));
+    return await runShellCommand(command, workspace, limit, ctx.ctl);
+  }
+  return '【工具错误】未知工具：' + name;
+}
+
+// ==================== 文件卡片 ====================
+// 把磁盘路径整理成发给页面的文件信息（工作区里的用相对路径，工作区外的用完整路径）
+function describeFile(ctx, file) {
+  let size = 0;
+  try {
+    size = fs.statSync(file).size;
+  } catch (err) {
+    return null;   // 文件已经不在了
+  }
+  const rel = path.relative(ctx.workspace, file);
+  const inWorkspace = rel && !rel.startsWith('..') && !path.isAbsolute(rel);
+  return { name: path.basename(file), path: inWorkspace ? rel : file, size: size };
+}
+
+// 回合开始时给工作区拍一张快照：记录每个文件的绝对路径和修改时间。
+// 结束时按快照对比：回合前就存在的文件不算产出，只有新出现或被改动的才算。
+function snapshotWorkspace(root) {
+  const snap = new Map();
+  let budget = MAX_FILE_SCAN;
+  const walk = (dir, depth) => {
+    if (depth > MAX_FILE_DEPTH || budget <= 0) return;
+    let entries;
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch (err) {
+      return;
+    }
+    for (const entry of entries) {
+      if (budget <= 0) return;
+      budget -= 1;
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        if (SKIP_DIRS.has(entry.name) || entry.name.startsWith('.')) continue;
+        walk(full, depth + 1);
+      } else if (entry.isFile()) {
+        try {
+          snap.set(full, fs.statSync(full).mtimeMs);
+        } catch (err) {
+          // 读不到就跳过
+        }
+      }
+    }
+  };
+  walk(root, 0);
+  return snap;
+}
+
+// 这一回合AI产出的文件：write_file / show_file 记下的，再加上 run_command 通过重定向或程序生成的
+// （后一种没法从工具参数里看出来，所以拿回合开始时的快照对比找出来）
+function collectFiles(app, ctx) {
+  const found = new Set(ctx.files ? ctx.files.keys() : []);
+  const ownFiles = new Set([
+    path.resolve(app.opt.sessionsPath),
+    path.resolve(app.opt.configPath),
+    path.resolve(app.opt.legacyPath),
+  ]);
+  const snap = ctx.snapshot || new Map();
+  let budget = MAX_FILE_SCAN;
+  const walk = (dir, depth) => {
+    if (depth > MAX_FILE_DEPTH || budget <= 0) return;
+    let entries;
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch (err) {
+      return;
+    }
+    for (const entry of entries) {
+      if (budget <= 0) return;
+      budget -= 1;
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        if (SKIP_DIRS.has(entry.name) || entry.name.startsWith('.')) continue;
+        walk(full, depth + 1);
+      } else if (entry.isFile()) {
+        if (ownFiles.has(full)) continue;   // 会话存档、配置文件是程序自己写的，不算AI产出
+        let st;
+        try {
+          st = fs.statSync(full);
+        } catch (err) {
+          continue;
+        }
+        const old = snap.get(full);
+        // 快照里没有 → 本回合新建；快照里有但时间变新 → 本回合被改动
+        if (old === undefined || st.mtimeMs > old + 1) found.add(full);
+      }
+    }
+  };
+  walk(ctx.workspace, 0);
+  const list = [];
+  for (const file of found) {
+    const info = describeFile(ctx, file);
+    if (info) list.push(info);
+  }
+  list.sort((a, b) => a.path.localeCompare(b.path));
+  return list;
+}
+
+// 预览 / 下载文件。token 和其它接口一样校验；路径限制与 read_file 相同
+function escapeHtml(s) {
+  return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+}
+
+function mdInline(s) {
+  s = s.replace(/`([^`]+)`/g, '<code>$1</code>');
+  s = s.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+  s = s.replace(/(^|[^*])\*([^*\n]+)\*/g, '$1<em>$2</em>');
+  s = s.replace(/\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g, '<a href="$2" target="_blank" rel="noreferrer">$1</a>');
+  return s;
+}
+
+// 极简 Markdown → HTML（标题/列表/代码块/引用/表格/分隔线/粗斜体/行内代码/链接），所有 HTML 先转义
+function renderMarkdown(text) {
+  const lines = String(text).replace(/\r\n?/g, '\n').split('\n');
+  const out = [];
+  let i = 0;
+  const isBlockStart = (line) => /^\s*(```|#{1,6}\s|>|[-*+]\s|\d+\.\s|([-*_])\2{2,}\s*$)/.test(line);
+  while (i < lines.length) {
+    const raw = lines[i];
+    const line = raw.trimEnd();
+    if (!line.trim()) { i += 1; continue; }
+    if (/^\s*```/.test(line)) {
+      i += 1;
+      const buf = [];
+      while (i < lines.length && !/^\s*```/.test(lines[i])) buf.push(lines[i++]);
+      i += 1;
+      out.push('<pre><code>' + escapeHtml(buf.join('\n')) + '</code></pre>');
+      continue;
+    }
+    if (/^\s*([-*_])\1{2,}\s*$/.test(line)) { out.push('<hr>'); i += 1; continue; }
+    const h = line.match(/^\s*(#{1,6})\s+(.*)$/);
+    if (h) {
+      const level = h[1].length;
+      out.push('<h' + level + '>' + mdInline(escapeHtml(h[2])) + '</h' + level + '>');
+      i += 1;
+      continue;
+    }
+    if (/^\s*>/.test(line)) {
+      const buf = [];
+      while (i < lines.length && /^\s*>/.test(lines[i])) {
+        buf.push(escapeHtml(lines[i].replace(/^\s*>\s?/, '')));
+        i += 1;
+      }
+      out.push('<blockquote>' + mdInline(buf.join('<br>')) + '</blockquote>');
+      continue;
+    }
+    if (/^\s*[-*+]\s+/.test(line)) {
+      const items = [];
+      while (i < lines.length && /^\s*[-*+]\s+/.test(lines[i])) {
+        items.push('<li>' + mdInline(escapeHtml(lines[i].replace(/^\s*[-*+]\s+/, ''))) + '</li>');
+        i += 1;
+      }
+      out.push('<ul>' + items.join('') + '</ul>');
+      continue;
+    }
+    if (/^\s*\d+\.\s+/.test(line)) {
+      const items = [];
+      while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i])) {
+        items.push('<li>' + mdInline(escapeHtml(lines[i].replace(/^\s*\d+\.\s+/, ''))) + '</li>');
+        i += 1;
+      }
+      out.push('<ol>' + items.join('') + '</ol>');
+      continue;
+    }
+    if (line.indexOf('|') >= 0 && i + 1 < lines.length && /^\s*\|?[\s:|-]+\|[\s:|-]*$/.test(lines[i + 1])) {
+      const cells = (l) => l.replace(/^\s*\|/, '').replace(/\|\s*$/, '').split('|').map((c) => c.trim());
+      const head = cells(line);
+      i += 2;
+      const rows = [];
+      while (i < lines.length && lines[i].indexOf('|') >= 0 && lines[i].trim()) {
+        rows.push(cells(lines[i]));
+        i += 1;
+      }
+      let html = '<table><thead><tr>' + head.map((c) => '<th>' + mdInline(escapeHtml(c)) + '</th>').join('') + '</tr></thead><tbody>';
+      for (const row of rows) {
+        html += '<tr>' + row.map((c) => '<td>' + mdInline(escapeHtml(c)) + '</td>').join('') + '</tr>';
+      }
+      out.push(html + '</tbody></table>');
+      continue;
+    }
+    const buf = [];
+    while (i < lines.length && lines[i].trim() && !isBlockStart(lines[i])) buf.push(escapeHtml(lines[i++]));
+    out.push('<p>' + mdInline(buf.join('<br>')) + '</p>');
+  }
+  return out.join('\n');
+}
+
+function mdPage(title, text) {
+  return '<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">'
+    + '<meta name="viewport" content="width=device-width, initial-scale=1">'
+    + '<title>' + escapeHtml(title) + '</title><style>'
+    + 'body{background:#1e1f22;color:#e8e8ea;font:15px/1.7 "Microsoft YaHei",system-ui,sans-serif;max-width:820px;margin:0 auto;padding:36px 24px 80px}'
+    + 'h1,h2,h3,h4,h5,h6{line-height:1.35;margin:1.4em 0 .5em;color:#fff}h1{font-size:1.9em;border-bottom:1px solid #3a3b42;padding-bottom:.3em}'
+    + 'h2{font-size:1.45em;border-bottom:1px solid #33343b;padding-bottom:.25em}'
+    + 'p{margin:.7em 0}ul,ol{padding-left:1.6em;margin:.6em 0}li{margin:.25em 0}'
+    + 'code{background:#2b2d33;border-radius:4px;padding:1px 5px;font-family:Consolas,monospace;font-size:.92em}'
+    + 'pre{background:#141518;border:1px solid #33343b;border-radius:8px;padding:12px 14px;overflow:auto}'
+    + 'pre code{background:none;padding:0}blockquote{margin:.8em 0;padding:.2em 1em;border-left:3px solid #4a6cf7;color:#b9bac2;background:#24262b;border-radius:0 6px 6px 0}'
+    + 'a{color:#7ea2ff}hr{border:0;border-top:1px solid #3a3b42;margin:1.6em 0}'
+    + 'table{border-collapse:collapse;margin:.9em 0;width:100%}th,td{border:1px solid #3a3b42;padding:6px 10px;text-align:left}th{background:#2b2d33}'
+    + 'img{max-width:100%}</style></head><body>' + renderMarkdown(text) + '</body></html>';
+}
+
+function handleFileDownload(app, res, url) {
+  const permission = normalizePermission(app.config.permission);
+  const workspace = app.config.workspace || PROJECT_DIR;
+  const file = resolveToolPath(workspace, url.searchParams.get('path'));
+  if (permission !== 'full' && !withinWorkspace(workspace, file)) {
+    return sendJson(res, 403, { error: '只能打开工作区里的文件：' + workspace });
+  }
+  let st;
+  try {
+    st = fs.statSync(file);
+  } catch (err) {
+    return sendJson(res, 404, { error: '文件不存在' });
+  }
+  if (!st.isFile()) return sendJson(res, 400, { error: '这不是一个文件' });
+  const name = path.basename(file);
+  const ext = path.extname(file).toLowerCase();
+  const type = FILE_TYPES[ext] || 'application/octet-stream';
+  const download = url.searchParams.get('download') === '1';
+  const headers = {
+    'Content-Type': type,
+    'Content-Length': st.size,
+    'X-Content-Type-Options': 'nosniff',
+    'Cache-Control': 'no-store',
+  };
+  if (ext === '.md' && !download) {
+    // Markdown 在浏览器里直接排版显示，而不是一串纯文本
+    let text = '';
+    try {
+      text = fs.readFileSync(file, 'utf8');
+    } catch (err) {
+      return sendJson(res, 500, { error: '读取 Markdown 失败：' + err.message });
+    }
+    const html = mdPage(name, text);
+    const len = Buffer.byteLength(html, 'utf8');
+    headers['Content-Type'] = 'text/html; charset=utf-8';
+    headers['Content-Length'] = len;
+    headers['Content-Security-Policy'] = "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; base-uri 'none'";
+    res.writeHead(200, headers);
+    res.end(html, 'utf8');
+    return;
+  }
+  if (download) {
+    headers['Content-Disposition'] = 'attachment; filename="file' + ext + '"; filename*=UTF-8\'\'' + encodeURIComponent(name);
+  } else {
+    // 网页类文件内嵌预览时放进沙箱：里面的脚本可以运行，但读不到本站页面里的令牌
+    if (type === 'text/html; charset=utf-8' || type === 'image/svg+xml') {
+      headers['Content-Security-Policy'] = 'sandbox allow-scripts';
+    }
+    headers['Content-Disposition'] = 'inline; filename*=UTF-8\'\'' + encodeURIComponent(name);
+  }
+  res.writeHead(200, headers);
+  const stream = fs.createReadStream(file);
+  stream.on('error', () => {
+    try {
+      res.destroy();
+    } catch (err) {
+      // 连接已断开
+    }
+  });
+  stream.pipe(res);
+}
+
+// 用系统的默认程序打开文件（由文件关联决定用哪个软件）
+async function handleOpenFile(app, req, res) {
+  const body = await readJson(req);
+  const permission = normalizePermission(app.config.permission);
+  const workspace = app.config.workspace || PROJECT_DIR;
+  const file = resolveToolPath(workspace, body.path);
+  if (permission !== 'full' && !withinWorkspace(workspace, file)) {
+    return sendJson(res, 403, { error: '只能打开工作区里的文件：' + workspace });
+  }
+  let st = null;
+  try {
+    st = fs.statSync(file);
+  } catch (err) {
+    st = null;
+  }
+  if (!st || !st.isFile()) return sendJson(res, 404, { error: '文件不存在：' + file });
+  try {
+    spawn('cmd.exe', ['/c', 'start', '', file], { detached: true, stdio: 'ignore', windowsHide: true }).unref();
+  } catch (err) {
+    return sendJson(res, 500, { error: '打开失败：' + err.message });
+  }
+  sendJson(res, 200, { ok: true });
+}
+
+async function handleChat(app, req, res) {
+  const body = await readJson(req);
+  const provider = app.config.providers.find((p) => p.name === body.provider);
+  const model = typeof body.model === 'string' && body.model ? body.model : app.config.current_model;
+  res.writeHead(200, SSE_HEADERS);
+  const send = (ev) => {
+    if (res.writableEnded || res.destroyed) return;
+    res.write('data: ' + JSON.stringify(ev) + '\n\n');
+  };
+  if (!provider || !provider.key || !provider.base) {
+    send({ type: 'error', text: '还没有配置可用的供应商，请先点击【供应商管理】添加接口地址和API Key。' });
+    res.end();
+    return;
+  }
+  const permission = normalizePermission(app.config.permission);
+  const workspace = app.config.workspace || PROJECT_DIR;
+  const history = [];
+  for (const m of (Array.isArray(body.messages) ? body.messages : []).slice(-MAX_HISTORY)) {
+    if (!m || (m.role !== 'user' && m.role !== 'assistant')) continue;
+    const content = sanitizeContent(m.content);
+    if (content === null) continue;
+    history.push({ role: m.role, content: content });
+  }
+  const llmMessages = [{
+    role: 'system',
+    content: buildSystemPrompt(app, permission, workspace),
+  }].concat(history);
+  const tools = buildTools(permission, workspace);
+  const ctl = makeAbort();
+  res.on('close', () => {
+    if (!res.writableFinished) ctl.abort();   // 页面点了【停止生成】或被关掉
+  });
+  const opt = app.opt;
+  const ctx = {
+    permission: permission,
+    workspace: workspace,
+    ctl: ctl,
+    files: new Map(),
+    snapshot: snapshotWorkspace(workspace),
+  };
+  let finalText = '';
+  let failed = false;
+  for (let round = 1;; round++) {
+    if (round > MAX_TOOL_ROUNDS) {
+      send({ type: 'error', text: '工具调用轮次太多，已停止' });
+      failed = true;
+      break;
+    }
+    const payload = { model: model, messages: llmMessages, stream: true, tools: tools };
+    const collect = { text: '', toolCalls: [] };
+    let attempt = 0;
+    for (;;) {
+      if (ctl.aborted) break;
+      attempt += 1;
+      try {
+        await streamOnce(app, provider, payload, send, ctl, collect);
+        break;
+      } catch (err) {
+        if (ctl.aborted) break;
+        const retryable = !err.afterStart && (err.status === undefined || RETRY_STATUS.has(err.status));
+        if (!retryable || attempt > opt.maxRetries) {
+          const prefix = err.afterStart ? '出错：连接中断（' : '出错：';
+          const suffix = err.afterStart ? '）' : '';
+          send({ type: 'error', text: prefix + shortErr(err) + suffix });
+          failed = true;
+          break;
+        }
+        send({
+          type: 'retry',
+          text: '第' + attempt + '次访问失败（' + shortErr(err) + '），' + opt.retryWait
+            + '秒后重试（第' + attempt + '/' + opt.maxRetries + '次重试）…',
+          wait: opt.retryWait,
+        });
+        if (await sleepUnlessAborted(opt.retryWait * 1000, ctl)) break;
+      }
+    }
+    if (ctl.aborted || failed) break;
+    finalText += collect.text;
+    const calls = collect.toolCalls.filter(Boolean).map((c, i) => ({
+      id: c.id || ('call_' + round + '_' + i),
+      name: c.name,
+      argsRaw: c.argsRaw || '{}',
+    }));
+    if (!calls.length) break;                 // 没有工具调用 → 这次回答结束了
+    llmMessages.push({
+      role: 'assistant',
+      content: collect.text || null,
+      tool_calls: calls.map((c) => ({
+        id: c.id,
+        type: 'function',
+        function: { name: c.name, arguments: c.argsRaw },
+      })),
+    });
+    for (const c of calls) {
+      send({ type: 'tool_call', name: c.name, arguments: String(c.argsRaw || '').slice(0, 300) });
+      let output;
+      try {
+        output = await executeTool(c.name, c.argsRaw, ctx);
+      } catch (err2) {
+        output = '【工具错误】' + (err2 && err2.message ? err2.message : err2);
+      }
+      if (ctl.aborted) break;
+      output = String(output === undefined ? '' : output);
+      send({ type: 'tool_result', name: c.name, output: output.slice(0, 6000) });
+      llmMessages.push({ role: 'tool', tool_call_id: c.id, content: output });
+    }
+    if (ctl.aborted) break;
+  }
+  // 这一回合产出的文件，在回答结束前一次性发给页面；页面只在本回合显示卡片，不存进聊天记录
+  const fileList = collectFiles(app, ctx);
+  if (fileList.length) send({ type: 'files', files: fileList });
+  if (ctl.aborted) send({ type: 'stopped' });
+  else if (!failed) send({ type: 'done', text: finalText });
+  res.end();
+}
+
+// ==================== 工作区 / 会话 ====================
+
+function loadSessions(app) {
+  let data = null;
+  try {
+    data = JSON.parse(fs.readFileSync(app.opt.sessionsPath, 'utf8'));
+  } catch (err) {
+    data = null;
+  }
+  app.sessions = (data && Array.isArray(data.sessions)) ? data.sessions : [];
+}
+
+function saveSessions(app) {
+  try {
+    const file = app.opt.sessionsPath;
+    fs.writeFileSync(file + '.tmp', JSON.stringify({ sessions: app.sessions }, null, 2), 'utf8');
+    fs.renameSync(file + '.tmp', file);
+  } catch (err) {
+    // 存盘失败不打断聊天
+  }
+}
+
+function newSessionId() {
+  return String(Date.now()) + '-' + crypto.randomBytes(3).toString('hex');
+}
+
+function handleSessionsList(app, res) {
+  const ws = app.config.workspace || PROJECT_DIR;
+  const list = app.sessions.slice()
+    .sort((a, b) => (b.updated || 0) - (a.updated || 0))
+    .map((s) => ({ id: s.id, title: s.title || '新会话', updated: s.updated || 0, workspace: s.workspace || ws }));
+  sendJson(res, 200, {
+    workspace: path.basename(ws),
+    workspacePath: ws,
+    workspaces: (app.config.workspaces || []).map(workspaceEntry),
+    sessions: list,
+  });
+}
+
+async function handleSessionCreate(app, req, res) {
+  const session = {
+    id: newSessionId(),
+    title: '新会话',
+    updated: Date.now(),
+    workspace: app.config.workspace || PROJECT_DIR,
+    messages: [],
+  };
+  app.sessions.unshift(session);
+  saveSessions(app);
+  sendJson(res, 200, { id: session.id, title: session.title, updated: session.updated, workspace: session.workspace });
+}
+
+function handleSessionGet(app, res, url) {
+  const id = String(url.searchParams.get('id') || '');
+  const s = app.sessions.find((x) => x.id === id);
+  if (!s) return sendJson(res, 404, { error: '会话不存在' });
+  sendJson(res, 200, {
+    id: s.id,
+    title: s.title || '新会话',
+    updated: s.updated || 0,
+    workspace: s.workspace || app.config.workspace || PROJECT_DIR,
+    messages: s.messages || [],
+  });
+}
+
+async function handleSessionSave(app, req, res) {
+  const body = await readJson(req);
+  const s = app.sessions.find((x) => x.id === body.id);
+  if (!s) return sendJson(res, 404, { error: '会话不存在' });
+  const at = Number(body.savedAt) || 0;
+  if (at && Number(s.savedAt) > at) {
+    // 先发出的旧快照后到达，别覆盖更新的回答
+    return sendJson(res, 200, { ok: true, stale: true });
+  }
+  if (at) s.savedAt = at;
+  if (!s.workspace) s.workspace = app.config.workspace || PROJECT_DIR;
+  if (typeof body.title === 'string' && body.title.trim()) {
+    s.title = body.title.trim().slice(0, 40);
+  }
+  s.updated = Date.now();
+  if (Array.isArray(body.messages)) {
+    const msgs = [];
+    for (const m of body.messages.slice(-400)) {
+      if (!m || (m.role !== 'user' && m.role !== 'assistant')) continue;
+      const content = sanitizeContent(m.content);
+      if (content === null) continue;
+      msgs.push({ role: m.role, content: content });
+    }
+    s.messages = msgs;
+  }
+  saveSessions(app);
+  sendJson(res, 200, { ok: true });
+}
+
+async function handleSessionDel(app, req, res) {
+  const body = await readJson(req);
+  const idx = app.sessions.findIndex((x) => x.id === body.id);
+  if (idx >= 0) {
+    app.sessions.splice(idx, 1);
+    saveSessions(app);
+  }
+  sendJson(res, 200, { ok: true });
+}
+
+async function handleWorkspace(app, req, res) {
+  const body = await readJson(req);
+  const p = typeof body.path === 'string' ? body.path.trim().replace(/^"|"$/g, '') : '';
+  if (!p) return sendJson(res, 400, { error: '请填工作区文件夹的完整路径' });
+  if (!path.isAbsolute(p)) return sendJson(res, 400, { error: '请填完整路径（例如 D:\\资料）' });
+  const norm = path.resolve(p);
+  if (!isDirPath(norm)) return sendJson(res, 400, { error: '这个文件夹不存在或不能读取：' + norm });
+  const list = app.config.workspaces || [];
+  let added = false;
+  if (!list.some((x) => wsKey(x) === wsKey(norm))) {
+    list.push(norm);
+    added = true;
+  }
+  app.config.workspaces = list;
+  // 添加目录默认只加入列表、不切换当前工作区；显式切换才改 workspace
+  const wantSwitch = body.switch !== false;
+  const switched = wantSwitch && wsKey(app.config.workspace || '') !== wsKey(norm);
+  if (wantSwitch || !app.config.workspace) app.config.workspace = norm;
+  saveConfig(app);
+  const current = app.config.workspace || norm;
+  sendJson(res, 200, {
+    workspace: path.basename(current),
+    workspacePath: current,
+    workspaces: list.map(workspaceEntry),
+    added: added,
+    addedPath: added ? norm : '',
+    switched: switched,
+  });
+}
+
+async function handleWorkspaceRemove(app, req, res) {
+  const body = await readJson(req);
+  const p = typeof body.path === 'string' ? body.path.trim().replace(/^"|"$/g, '') : '';
+  if (!p) return sendJson(res, 400, { error: '缺少工作区路径' });
+  const norm = path.resolve(p);
+  const list = app.config.workspaces || [];
+  const idx = list.findIndex((x) => wsKey(x) === wsKey(norm));
+  if (idx < 0) return sendJson(res, 404, { error: '工作区不在列表里' });
+  if (list.length <= 1) return sendJson(res, 400, { error: '至少保留一个工作区' });
+  if (wsKey(app.config.workspace || '') === wsKey(list[idx])) {
+    return sendJson(res, 400, { error: '当前工作区不能移除，请先切换到别的目录' });
+  }
+  app.config.workspaces = list.filter((x, i) => i !== idx);
+  app.config.workspace = app.config.workspaces.find((w) => wsKey(w) === wsKey(app.config.workspace)) || app.config.workspaces[0];
+  saveConfig(app);
+  sendJson(res, 200, {
+    workspace: path.basename(app.config.workspace),
+    workspacePath: app.config.workspace,
+    workspaces: app.config.workspaces.map(workspaceEntry),
+  });
+}
+
+// ==================== 配置接口 ====================
+
+async function handlePostConfig(app, req, res) {
+  const body = await readJson(req);
+  if (!Array.isArray(body.providers)) return sendJson(res, 400, { error: 'providers 必须是列表' });
+  const old = app.config.providers;
+  const providers = [];
+  const names = [];
+  for (const item of body.providers.slice(0, 200)) {
+    const p = normProvider(item);
+    if (!p.name) continue;   // 名称为空的不保存
+    // 没填新key就沿用原来的（按它在保存前列表里的位置找）
+    if (!p.key && item && Number.isInteger(item.origIndex) && old[item.origIndex]) {
+      p.key = old[item.origIndex].key;
+    }
+    let name = p.name;
+    for (let n = 2; names.includes(name); n++) name = p.name + ' (' + n + ')';
+    p.name = name;
+    names.push(name);
+    providers.push(p);
+  }
+  app.config.providers = providers;
+  const wanted = typeof body.current_provider === 'string'
+    ? body.current_provider : app.config.current_provider;
+  const current = providers.find((p) => p.name === wanted);
+  if (current) {
+    app.config.current_provider = current.name;
+    if (typeof body.current_model === 'string' && body.current_model) {
+      app.config.current_model = body.current_model;
+    } else if (!app.config.current_model) {
+      app.config.current_model = current.models[0] || '';
+    }
+  } else {
+    const first = providers[0];
+    app.config.current_provider = first ? first.name : '';
+    app.config.current_model = first ? (first.models[0] || '') : '';
+  }
+  saveConfig(app);
+  sendJson(res, 200, publicConfig(app));
+}
+
+async function handleSelection(app, req, res) {
+  const body = await readJson(req);
+  const provider = app.config.providers.find((p) => p.name === body.current_provider);
+  if (!provider) return sendJson(res, 400, { error: '供应商不存在' });
+  if (body.permission !== undefined) {
+    if (!PERMISSIONS.has(body.permission)) {
+      return sendJson(res, 400, { error: '权限设定值不合法' });
+    }
+    app.config.permission = body.permission;
+  }
+  app.config.current_provider = provider.name;
+  app.config.current_model = String(body.current_model || provider.models[0] || '');
+  saveConfig(app);
+  sendJson(res, 200, { ok: true });
+}
+
+// ==================== 页面与请求入口 ====================
+
+function serveStatic(app, res, pathname) {
+  const rel = pathname === '/' ? 'index.html' : pathname.slice(1);
+  const file = path.normalize(path.join(PUBLIC_DIR, rel));
+  if (file !== PUBLIC_DIR && !file.startsWith(PUBLIC_DIR + path.sep)) {
+    return sendJson(res, 403, { error: '禁止访问' });
+  }
+  fs.readFile(file, (err, data) => {
+    if (err) return sendJson(res, 404, { error: '页面不存在' });
+    const type = CONTENT_TYPES[path.extname(file).toLowerCase()];
+    if (!type) return sendJson(res, 404, { error: '页面不存在' });
+    let body = data;
+    if (rel === 'index.html') {
+      // 把本次运行的令牌写进页面；页面每次请求接口都要带上它，
+      // 这样别的网页即使知道端口也没法偷偷调用这里的接口
+      body = Buffer.from(data.toString('utf8').split('__CSRF_TOKEN__').join(app.token), 'utf8');
+    }
+    res.writeHead(200, { 'Content-Type': type, 'Cache-Control': 'no-store', 'Content-Length': body.length });
+    res.end(body);
+  });
+}
+
+function openEvents(app, req, res) {
+  res.writeHead(200, SSE_HEADERS);
+  res.write(': connected\n\n');
+  app.events.add(res);
+  const ping = setInterval(() => {
+    if (res.writableEnded || res.destroyed) return;
+    try {
+      res.write(': ping\n\n');
+    } catch (err) {
+      // 连接已断开
+    }
+  }, 25000);
+  app.timers.add(ping);
+  const cleanup = () => {
+    clearInterval(ping);
+    app.timers.delete(ping);
+    app.events.delete(res);
+  };
+  res.on('close', cleanup);
+  res.on('error', cleanup);
+}
+
+async function handle(app, req, res) {
+  // 只接受本机地址，拒绝其它网站跨站调用（防止网页偷偷改配置、把key发到别处）
+  const host = String(req.headers.host || '').toLowerCase();
+  if (host !== '127.0.0.1:' + app.port && host !== 'localhost:' + app.port) {
+    return sendJson(res, 403, { error: '禁止访问' });
+  }
+  const origin = req.headers.origin;
+  if (origin && origin !== 'http://127.0.0.1:' + app.port && origin !== 'http://localhost:' + app.port) {
+    return sendJson(res, 403, { error: '禁止跨站访问' });
+  }
+  const base = 'http://127.0.0.1:' + app.port;
+  let url;
+  try {
+    url = new URL(req.url, base);
+  } catch (err) {
+    return sendJson(res, 400, { error: '地址格式错误' });
+  }
+  let pathname;
+  try {
+    pathname = decodeURIComponent(url.pathname);
+  } catch (err) {
+    return sendJson(res, 400, { error: '地址格式错误' });
+  }
+  if (!pathname.startsWith('/api/')) return serveStatic(app, res, pathname);
+
+  const token = req.headers['x-token'];
+  if (token !== app.token && url.searchParams.get('token') !== app.token) {
+    return sendJson(res, 403, { error: '令牌校验失败，请刷新页面' });
+  }
+  if (req.method === 'GET' && pathname === '/api/events') return openEvents(app, req, res);
+  if (req.method === 'GET' && pathname === '/api/config') return sendJson(res, 200, publicConfig(app));
+  if (req.method === 'GET' && pathname === '/api/provider_key') {
+    const index = Number(url.searchParams.get('index'));
+    const p = app.config.providers[index];
+    if (!Number.isInteger(index) || index < 0 || !p) return sendJson(res, 404, { error: '供应商不存在' });
+    return sendJson(res, 200, { key: p.key });
+  }
+  if (req.method === 'GET' && pathname === '/api/file') return handleFileDownload(app, res, url);
+  if (req.method === 'POST' && pathname === '/api/open') return handleOpenFile(app, req, res);
+  if (req.method === 'POST' && pathname === '/api/config') return handlePostConfig(app, req, res);
+  if (req.method === 'POST' && pathname === '/api/selection') return handleSelection(app, req, res);
+  if (req.method === 'POST' && pathname === '/api/chat') return handleChat(app, req, res);
+  if (req.method === 'GET' && pathname === '/api/sessions') return handleSessionsList(app, res);
+  if (req.method === 'POST' && pathname === '/api/sessions') return handleSessionCreate(app, req, res);
+  if (req.method === 'GET' && pathname === '/api/session') return handleSessionGet(app, res, url);
+  if (req.method === 'POST' && pathname === '/api/session') return handleSessionSave(app, req, res);
+  if (req.method === 'POST' && pathname === '/api/session_delete') return handleSessionDel(app, req, res);
+  if (req.method === 'POST' && pathname === '/api/workspace') return handleWorkspace(app, req, res);
+  if (req.method === 'POST' && pathname === '/api/workspace_remove') return handleWorkspaceRemove(app, req, res);
+  sendJson(res, 404, { error: '接口不存在' });
+}
+
+function openBrowser(url) {
+  const target = process.platform === 'win32'
+    ? { cmd: 'cmd', args: ['/c', 'start', '', url] }
+    : process.platform === 'darwin'
+      ? { cmd: 'open', args: [url] }
+      : { cmd: 'xdg-open', args: [url] };
+  try {
+    spawn(target.cmd, target.args, { detached: true, stdio: 'ignore', windowsHide: true }).unref();
+  } catch (err) {
+    // 打不开浏览器也没关系，地址已经打印出来了
+  }
+}
+
+// 启动服务。options 用于测试时改端口、配置路径等；返回 { url, port, close() }
+function start(options) {
+  const opt = Object.assign({}, DEFAULTS, {
+    configPath: path.join(PROJECT_DIR, 'ai_gui_config.json'),
+    legacyPath: path.join(PROJECT_DIR, 'ai_terminal_config.txt'),
+    sessionsPath: path.join(ROOT, 'sessions.json'),
+  }, options || {});
+  const app = {
+    opt: opt,
+    config: { current_provider: '', current_model: '', providers: [], permission: 'workspace', workspace: PROJECT_DIR, workspaces: [PROJECT_DIR] },
+    sessions: [],        // 工作区里的会话（聊天记录）
+    events: new Set(),   // 已连上来的页面通知通道
+    timers: new Set(),
+    token: crypto.randomBytes(24).toString('hex'),
+    systemPrompt: fs.readFileSync(path.join(ROOT, 'prompt.txt'), 'utf8').replace(/^\uFEFF/, ''),
+    server: null,
+    port: 0,
+    url: '',
+  };
+  loadConfig(app);
+  loadSessions(app);
+  const server = http.createServer((req, res) => {
+    res.on('error', () => {});
+    handle(app, req, res).catch((err) => {
+      if (res.headersSent) {
+        try {
+          res.end();
+        } catch (e) {
+          // 连接已断开
+        }
+        return;
+      }
+      sendJson(res, err.status || 500, { error: err.message || '服务器内部错误' });
+    });
+  });
+  app.server = server;
+  return new Promise((resolve, reject) => {
+    let port = opt.port;
+    let tries = 0;
+    const onError = (err) => {
+      // 端口被占用就换下一个端口
+      if (err.code === 'EADDRINUSE' && opt.port !== 0 && tries < 20) {
+        tries += 1;
+        port += 1;
+        tryListen();
+      } else {
+        reject(err);
+      }
+    };
+    const tryListen = () => {
+      server.once('error', onError);
+      server.listen(port, '127.0.0.1', () => {
+        server.removeListener('error', onError);
+        app.port = server.address().port;
+        app.url = 'http://127.0.0.1:' + app.port + '/';
+        app.close = () => new Promise((done) => {
+          const fallback = setTimeout(done, 2000);
+          for (const t of app.timers) clearInterval(t);
+          for (const client of app.events) {
+            try {
+              client.end();
+            } catch (err) {
+              // 已断开
+            }
+          }
+          server.close(() => {
+            clearTimeout(fallback);
+            done();
+          });
+          if (server.closeAllConnections) server.closeAllConnections();
+        });
+        if (opt.openBrowser) openBrowser(app.url);
+        resolve(app);
+      });
+    };
+    tryListen();
+  });
+}
+
+module.exports = { start: start };
+
+if (require.main === module) {
+  start({ openBrowser: !process.argv.includes('--no-open') }).then((app) => {
+    console.log('AI Web UI started: ' + app.url);
+    console.log('If the browser did not open automatically, copy the address above into your browser.');
+    console.log('Close this window (or press Ctrl+C) to stop the server.');
+  }).catch((err) => {
+    console.error('Startup failed: ' + (err && err.message ? err.message : err));
+    process.exit(1);
+  });
+}
