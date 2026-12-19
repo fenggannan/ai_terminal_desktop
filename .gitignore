@@ -1,0 +1,12 @@
+# 本机配置与会话记录（含 API Key / 聊天内容，绝不入库）
+ai_gui_config.json
+sessions.json
+
+# 环境
+node_modules/
+*.log
+
+# 系统
+.DS_Store
+Thumbs.db
+desktop.ini
