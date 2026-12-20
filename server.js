@@ -12,6 +12,8 @@ const crypto = require('crypto');
 const { spawn, spawnSync } = require('child_process');
 
 const I18N = require('./public/i18n.js');   // 界面语言字典（与前端共用）
+const guard = require('./guard.js');        // workspace 档的写入守卫（%VAR% 展开 / cd 推进 / junction 解析）
+const sandbox = require('./lib/sandbox.js'); // workspace 档的内核级隔离（Windows AppContainer）
 
 const ROOT = __dirname;                  // ai_web 目录
 const PROJECT_DIR = path.dirname(ROOT);  // 上一层目录：ai_gui.pyw 和配置文件都在这里
@@ -579,7 +581,7 @@ function sanitizeContent(content) {
 function buildSystemPrompt(app, permission, workspace) {
   const labels = {
     readonly: '仅可查看（terminal 只能执行 dir / type / findstr 等查看命令，不能写文件）',
-    workspace: '工作区内修改（terminal 可读全盘；创建/修改/删除文件仅限工作区 ' + workspace + ' 内——包括重定向写入、复制、移动、删除；禁止任何指向工作区外的写操作）',
+    workspace: '工作区内修改（terminal 可读全盘；创建/修改/删除文件仅限工作区 ' + workspace + ' 内——包括重定向写入、复制、移动、删除。执行前会把命令里的写目标还原成真实路径（展开 %变量%、按 cd 推进目录、解开 junction）再比对，落在工作区外的写入直接拒绝）',
     full: '完全权限（terminal 可以读写任意路径）',
   };
   return [
@@ -660,51 +662,6 @@ function isReadonlyCommand(command) {
   if (!words.length) return false;
   if (words[0].toLowerCase() === 'del' || words[0].toLowerCase() === 'rd') return false;
   return READONLY_COMMANDS.has(words[0].toLowerCase());
-}
-
-// workspace 档的写意图启发式：该档位原本对 shell 命令内容零检查，
-// 重定向/删除/复制等写法可能把文件写到工作区外，这里先识别“有写动作”的命令，
-// 再由 terminal 执行链进一步检查命令里的绝对路径是否越界。
-const WRITE_KEYWORDS = new Set([
-  'del', 'erase', 'rd', 'rmdir', 'ren', 'rename', 'move', 'copy',
-  'xcopy', 'robocopy', 'md', 'mkdir',
-  'powershell', 'pwsh', 'wscript', 'cscript', 'mshta',
-]);
-function hasWriteIntent(command) {
-  const text = String(command || '');
-  if (text.indexOf('>') !== -1) return true;                  // 任何带 > 的重定向（> >> 2> 2>&1）都算写
-  const bases = text.split(/[\s"'&|,;()]+/).filter(Boolean).map((w) =>
-    w.toLowerCase().split(/[\\/]/).pop().replace(/\.exe$/, ''));   // 整词比对，取路径尾段并去掉 .exe，避免误伤 directory 之类的普通单词
-  if (bases.some((b) => WRITE_KEYWORDS.has(b))) return true;
-  // 这三个宿主只有带下载/上传参数才算写（不带参数时通常是读）
-  if (bases.indexOf('curl') !== -1
-    && /(^|[\s"'])-(?:o|O|output|T|upload-file)(?=[\s"'=]|$)/.test(text)) return true;
-  if (bases.indexOf('certutil') !== -1
-    && /(^|[\s"'])[-\/](?:urlcache|f)(?=[\s"'=]|$)/.test(text)) return true;
-  if (bases.indexOf('bitsadmin') !== -1
-    && /(^|[\s"'])\/transfer(?=[\s"'=]|$)/.test(text)) return true;
-  return false;
-}
-
-// 提取命令里的绝对路径 token：盘符路径 X:\...（兼容 X:/...）与 UNC 路径 \\server\share...
-// 路径段到空白、引号、命令分隔符（& | < >）为止；带空格的引号路径会被截断，
-// 截断出来的前缀若在工作区外同样会被拦，属于保守方向；%VAR%\file 这类环境变量路径提取不到，是已知盲区。
-function extractAbsPaths(command) {
-  const re = /[a-zA-Z]:[\\/][^"'&|<>\s]*|\\{2}[^"'&|<>\s]+/g;
-  const out = [];
-  let m;
-  while ((m = re.exec(String(command || ''))) !== null) {
-    const p = m[0].replace(/[.,;\\]+$/, '');                  // 去掉结尾悬空的反斜杠/标点
-    if (p) out.push(p);
-  }
-  return out;
-}
-
-// 判断一个路径是否落在工作区内（大小写不敏感，规范化后比较，容忍末尾反斜杠）
-function isPathInsideWorkspace(workspace, p) {
-  const root = path.normalize(String(workspace || '')).replace(/[\\/]+$/, '');
-  const target = path.normalize(String(p || ''));
-  return !!root && withinWorkspace(root, target);
 }
 
 // cmd.exe 默认按系统代码页（中文 Windows 是 GBK）输出，直接按 UTF-8 解码会乱码。
@@ -1174,22 +1131,33 @@ async function executeTool(name, rawArgs, ctx) {
   if (name === 'terminal') {
     const command = String(args.command || '').trim();
     if (!command) return '【工具错误】缺少 command 参数';
-    if (permission === 'readonly' && !isReadonlyCommand(command)) {
-      return '【权限拦截】当前权限为仅可查看，只能执行 dir / type / findstr 这类查看命令';
-    }
-    // workspace 档：命令内容启发式拦截——重定向/删除/复制等写法若指向工作区外则拒绝
-    if (permission === 'workspace' && hasWriteIntent(command)) {
-      const deny = '【权限拦截】当前权限为工作区内修改，检测到指向工作区外的写入操作。如需全盘读写，请在输入框左下把权限切到「完全权限」。';
-      if (/\.\.[\\/]/.test(command)) return deny;             // 含 ..\ 或 ../ 的写命令按路径逃逸处理，保守拦截
-      // 提取到的绝对路径只要有一个不在工作区内就拦截；其余情况（纯相对路径、
-      // 或绝对路径全部落在工作区内）放行：默认 cwd 就是工作区，相对写入落点安全
-      if (extractAbsPaths(command).some((p) => !isPathInsideWorkspace(workspace, p))) return deny;
-    }
     const toolsCfg = normalizeToolSettings(ctx.toolSettings);
     const seconds = Number(args.timeout);
     const timeoutMs = Number.isFinite(seconds) && seconds > 0
       ? Math.min(600, Math.max(1, Math.round(seconds))) * 1000
       : toolsCfg.command_timeout_ms;
+    if (permission === 'readonly' && !isReadonlyCommand(command)) {
+      return '【权限拦截】当前权限为仅可查看，只能执行 dir / type / findstr 这类查看命令';
+    }
+    // workspace 档：写入守卫（guard.js）。
+    // 历史上试过把命令丢进 AppContainer 里跑让内核裁决写入（lib/sandbox.js），
+    // 写隔离成立但 AppContainer 连目录枚举一起拒（dir 直接 Access is denied），
+    // 终端里没法用，已默认关闭（AITERMINAL_SANDBOX=1 可开回实验）。
+    if (permission === 'workspace') {
+      const boxed = process.env.AITERMINAL_SANDBOX === '1'
+        ? await sandbox.run(command, workspace, timeoutMs, toolsCfg.output_limit_bytes, ctx.ctl)
+        : null;
+      if (boxed !== null) return boxed;
+      // 启发式守卫：把命令里的写目标还原成真实绝对路径再判断：
+      // 展开 %VAR% → 按 cd/pushd 推进当前目录 → 解析 junction/符号链接 → 逐个比对工作区。
+      const verdict = guard.checkWorkspaceWrite(command, workspace, {
+        cwd: workspace, env: process.env,
+      });
+      if (!verdict.ok) {
+        return '【权限拦截】' + verdict.reason
+          + '当前权限为「工作区内修改」，如需全盘读写，请在输入框左下把权限切到「完全权限」。';
+      }
+    }
     return await runShellCommand(command, workspace, timeoutMs, toolsCfg.output_limit_bytes, ctx.ctl);
   }
   return '【工具错误】未知工具：' + name;
