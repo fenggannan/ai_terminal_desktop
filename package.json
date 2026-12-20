@@ -1,27 +1,8 @@
-{
+﻿{
   "name": "ai_terminal",
-  "version": "0.1.1",
-  "description": "本地运行的 AI 聊天网页：OpenAI 兼容接口，零第三方依赖",
+  "version": "0.1.2",
+  "description": "本地网页终端 + AI 聊天助手（OpenAI 兼容接口）",
   "main": "server.js",
-  "type": "commonjs",
-  "scripts": {
-    "start": "node server.js"
-  },
-  "engines": {
-    "node": ">=18"
-  },
-  "keywords": [
-    "ai",
-    "chat",
-    "openai",
-    "local",
-    "nodejs"
-  ],
-  "files": [
-    "server.js",
-    "prompt.txt",
-    "public",
-    "启动.bat",
-    "使用说明.md"
-  ]
+  "scripts": { "start": "node server.js" },
+  "engines": { "node": ">=18" }
 }
