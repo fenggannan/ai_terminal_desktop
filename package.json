@@ -1,6 +1,6 @@
 {
   "name": "ai_terminal",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "本地运行的 AI 聊天网页：OpenAI 兼容接口，零第三方依赖",
   "main": "server.js",
   "type": "commonjs",

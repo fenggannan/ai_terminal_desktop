@@ -7,6 +7,7 @@ const http = require('http');
 const https = require('https');
 const fs = require('fs');
 const path = require('path');
+const os = require('os');
 const crypto = require('crypto');
 const { spawn, spawnSync } = require('child_process');
 
@@ -84,6 +85,22 @@ function normalizePermission(v) {
   return PERMISSIONS.has(v) ? v : 'workspace';
 }
 
+// 终端工具的两个可调参数（在主界面“设置”里改，存进 ai_gui_config.json）
+const DEFAULT_TOOL_SETTINGS = { command_timeout_ms: 120000, output_limit_bytes: 64000 };
+function normalizeToolSettings(t) {
+  t = (t && typeof t === 'object') ? t : {};
+  const timeout = Number(t.command_timeout_ms);
+  const limit = Number(t.output_limit_bytes);
+  return {
+    command_timeout_ms: Number.isFinite(timeout)
+      ? Math.min(600000, Math.max(1000, Math.round(timeout)))
+      : DEFAULT_TOOL_SETTINGS.command_timeout_ms,
+    output_limit_bytes: Number.isFinite(limit)
+      ? Math.min(1048576, Math.max(1024, Math.round(limit)))
+      : DEFAULT_TOOL_SETTINGS.output_limit_bytes,
+  };
+}
+
 function normProvider(p) {
   p = p || {};
   return {
@@ -153,6 +170,7 @@ function loadConfig(app) {
         permission: normalizePermission(data.permission),
         workspace: current,
         workspaces: workspaces,
+        tools: normalizeToolSettings(data.tools),
       };
       return;
     }
@@ -172,6 +190,7 @@ function loadConfig(app) {
     permission: 'workspace',
     workspace: PROJECT_DIR,
     workspaces: [PROJECT_DIR],
+    tools: normalizeToolSettings(null),
   };
   saveConfig(app);
 }
@@ -195,6 +214,7 @@ function publicConfig(app) {
     permission: normalizePermission(app.config.permission),
     workspace: app.config.workspace,
     workspaces: (app.config.workspaces || []).map(workspaceEntry),
+    tools: normalizeToolSettings(app.config.tools),
     providers: app.config.providers.map((p, index) => ({
       name: p.name,
       base: p.base,
@@ -525,9 +545,9 @@ function sanitizeContent(content) {
 
 function buildSystemPrompt(app, permission, workspace) {
   const labels = {
-    readonly: '仅可查看（只能用 list_directory / read_file 看文件，不能写文件、不能运行命令）',
-    workspace: '工作区内修改（文件操作限在工作区里；run_command 在工作区里执行）',
-    full: '完全权限（文件操作不限路径；run_command 在工作区里执行）',
+    readonly: '仅可查看（terminal 只能执行 dir / type / findstr 等查看命令，不能写文件）',
+    workspace: '工作区内修改（terminal 在工作区里执行，可以读写工作区里的文件）',
+    full: '完全权限（terminal 可以读写任意路径）',
   };
   return [
     app.systemPrompt,
@@ -538,28 +558,27 @@ function buildSystemPrompt(app, permission, workspace) {
   ].join('\n');
 }
 
-function buildTools(permission, workspace) {
+function buildTools(permission, workspace, toolSettings) {
+  const settings = normalizeToolSettings(toolSettings);   // 没传就退回默认值，避免整个请求直接异常
   const tools = [];
+  const timeoutMs = settings.command_timeout_ms;
+  const limitBytes = settings.output_limit_bytes;
   tools.push({
     type: 'function',
     function: {
-      name: 'list_directory',
-      description: '列出一个文件夹里的文件。工作区：' + workspace,
-      parameters: { type: 'object', properties: { path: { type: 'string', description: '文件夹路径（相对工作区，默认工作区本身）' } } },
-    },
-  });
-  tools.push({
-    type: 'function',
-    function: {
-      name: 'read_file',
-      description: '读取一个文本文件的内容',
+      name: 'terminal',
+      description: '直接执行一条命令行（Windows cmd 命令），返回 stdout、stderr 和退出码。'
+        + '工作区：' + workspace + '。命令默认超时 ' + Math.round(timeoutMs / 1000) + ' 秒；'
+        + '每个输出流最多返回 ' + limitBytes + ' 字节，超出部分会转存到临时文件并在结果里给出路径。'
+        + '写文件、读文件、列目录都用这个工具（例如 type、dir、python 脚本、echo 重定向），'
+        + '写完后用 show_file 把文件卡片发给用户。',
       parameters: {
         type: 'object',
         properties: {
-          path: { type: 'string', description: '文件路径（相对工作区或完整路径）' },
-          max_length: { type: 'number', description: '最多读多少字符，默认 20000' },
+          command: { type: 'string', description: '要执行的命令行，例如 dir 或 python a.py' },
+          timeout: { type: 'number', description: '最长等多少秒（可选，默认 ' + Math.round(timeoutMs / 1000) + '，最多 600）' },
         },
-        required: ['path'],
+        required: ['command'],
       },
     },
   });
@@ -567,9 +586,9 @@ function buildTools(permission, workspace) {
     type: 'function',
     function: {
       name: 'show_file',
-      description: '把一个文件以“文件卡片”的形式发给用户，用户可以直接打开预览或下载。'
+      description: '把一个文件以“文件卡片”的形式发给用户，用户可以直接浏览或打开。'
         + '当用户要求“把文件发给我”“再给一次文件”“打开看看”时调用这个工具，不要只回复路径。'
-        + '你刚用 write_file 写好的文件会在回答结束后自动附上卡片，不需要再调用本工具。',
+        + '你刚用 terminal 写好的文件会在回答结束后自动附上卡片，不需要再调用本工具。',
       parameters: {
         type: 'object',
         properties: {
@@ -579,38 +598,6 @@ function buildTools(permission, workspace) {
       },
     },
   });
-  if (permission !== 'readonly') {
-    tools.push({
-      type: 'function',
-      function: {
-        name: 'write_file',
-        description: '把一个文本文件写到磁盘（会覆盖原内容）。可以写任何类型的文本文件：.py、.html、.css、.js、.txt、.md、.json、.csv 等',
-        parameters: {
-          type: 'object',
-          properties: {
-            path: { type: 'string', description: '文件路径' },
-            content: { type: 'string', description: '要写入的文本内容' },
-          },
-          required: ['path', 'content'],
-        },
-      },
-    });
-    tools.push({
-      type: 'function',
-      function: {
-        name: 'run_command',
-        description: '在工作区里执行一条终端命令（Windows 的 cmd 命令），返回命令输出',
-        parameters: {
-          type: 'object',
-          properties: {
-            command: { type: 'string', description: '要执行的命令行，例如 dir 或 python a.py' },
-            timeout: { type: 'number', description: '最长等多少秒，默认 30，最多 120' },
-          },
-          required: ['command'],
-        },
-      },
-    });
-  }
   return tools;
 }
 
@@ -626,12 +613,116 @@ function resolveToolPath(workspace, p) {
   return path.isAbsolute(p) ? path.normalize(p) : path.normalize(path.join(workspace, p));
 }
 
-function runShellCommand(command, cwd, timeoutSec, ctl) {
+// “仅可查看”权限下只放行查看类命令：命令的第一个词必须在白名单里，
+// 且不能带重定向/管道/串联，避免 dir > a.txt 这种借道写文件。
+const READONLY_COMMANDS = new Set([
+  'dir', 'type', 'findstr', 'find', 'more', 'where', 'fc', 'tree',
+  'echo', 'cd', 'chdir', 'ver', 'vol', 'systeminfo', 'whoami',
+  'hostname', 'ping', 'tasklist', 'date', 'time', 'set',
+]);
+function isReadonlyCommand(command) {
+  const text = String(command || '');
+  if (/[>|&<]|`/.test(text)) return false;                    // 重定向、管道、串联一律拒绝
+  const words = text.split(/\s+/).filter(Boolean);
+  if (!words.length) return false;
+  if (words[0].toLowerCase() === 'del' || words[0].toLowerCase() === 'rd') return false;
+  return READONLY_COMMANDS.has(words[0].toLowerCase());
+}
+
+// cmd.exe 默认按系统代码页（中文 Windows 是 GBK）输出，直接按 UTF-8 解码会乱码。
+// 先按 UTF-8 严格解码：出现替换符就回退到 GBK。
+function decodeBuffer(buf) {
+  if (!buf || !buf.length) return '';
+  const utf8 = buf.toString('utf8');
+  if (utf8.indexOf('\uFFFD') === -1) return utf8;
+  try {
+    return new TextDecoder('gbk').decode(buf);
+  } catch (err) {
+    return utf8;
+  }
+}
+
+function decodeConsole(chunks) {
+  if (!chunks || !chunks.length) return '';
+  return decodeBuffer(Buffer.concat(chunks));
+}
+
+function formatBytes(n) {
+  n = Number(n) || 0;
+  if (n < 1024) return n + ' B';
+  if (n < 1024 * 1024) return (n / 1024).toFixed(1) + ' KB';
+  return (n / 1024 / 1024).toFixed(2) + ' MB';
+}
+
+// 单个输出流：只留最多 limitBytes 在内存里给模型看，
+// 超出部分（一旦发生，就把从头到现在的全部输出）写进临时文件，一点不丢。
+function makeOutputStream(limitBytes) {
+  const chunks = [];
+  let size = 0;
+  let stream = null;
+  let spillPath = '';
+  let overflowed = false;
+  let spillFailed = false;
+  const spillDir = path.join(os.tmpdir(), 'ai_terminal_output');
+  const openSpill = () => {
+    if (stream || spillFailed) return !!stream;
+    try {
+      fs.mkdirSync(spillDir, { recursive: true });
+      spillPath = path.join(spillDir, 'cmd-' + Date.now() + '-' + crypto.randomBytes(3).toString('hex') + '.log');
+      stream = fs.createWriteStream(spillPath);
+      for (const c of chunks) stream.write(c);   // 补上此前留在内存里的那段，文件才是完整输出
+      return true;
+    } catch (err) {
+      spillFailed = true;
+      return false;
+    }
+  };
+  return {
+    feed(buf) {
+      let rest = buf;
+      if (size < limitBytes) {
+        const room = limitBytes - size;
+        const head = buf.length <= room ? buf : buf.slice(0, room);
+        chunks.push(head);
+        size += head.length;
+        rest = buf.length <= room ? Buffer.alloc(0) : buf.slice(room);
+      }
+      if (!rest.length) return;
+      overflowed = true;
+      if (stream) {
+        try { stream.write(rest); } catch (err) { spillFailed = true; }
+        return;
+      }
+      if (openSpill()) {
+        try { stream.write(rest); } catch (err) { spillFailed = true; }
+      }
+    },
+    text() {
+      return decodeConsole(chunks).trim();
+    },
+    note(label) {
+      if (!overflowed) return '';
+      if (stream && !spillFailed) return '（' + label + '超过 ' + limitBytes + ' 字节上限，完整输出已转存：' + spillPath + '）';
+      return '（' + label + '超过 ' + limitBytes + ' 字节上限，超出部分已丢弃）';
+    },
+    close() {
+      return new Promise((resolve) => {
+        if (!stream) return resolve();
+        stream.end(() => resolve());
+      });
+    },
+  };
+}
+
+function runShellCommand(command, cwd, timeoutMs, limitBytes, ctl) {
   return new Promise((resolve) => {
     let child;
     try {
-      child = spawn('cmd', ['/c', command], {
+      // 用 shell 模式而不是 spawn('cmd', ['/c', command])：
+      // 后者会按 argv 规则给带引号的命令加反斜杠转义，cmd 不认，node -e "…" 这类命令会静默失败。
+      child = spawn(command, {
         cwd: cwd,
+        shell: process.env.COMSPEC || 'cmd.exe',
         windowsHide: true,
         stdio: ['ignore', 'pipe', 'pipe'],
         env: Object.assign({}, process.env),
@@ -639,35 +730,46 @@ function runShellCommand(command, cwd, timeoutSec, ctl) {
     } catch (err) {
       return resolve('【工具错误】无法启动命令：' + err.message);
     }
-    let out = '';
-    let errOut = '';
+    // shell 模式下 child 是 cmd.exe，子进程（python.exe 等）不一定跟着退出，超时要连子孙一起清
+    const killTree = () => {
+      try {
+        spawnSync('taskkill', ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
+      } catch (err) {
+        try { child.kill(); } catch (err2) { /* 忽略 */ }
+      }
+    };
+    const out = makeOutputStream(limitBytes);
+    const errOut = makeOutputStream(limitBytes);
     let done = false;
     let timer = null;
-    const finish = (extra) => {
+    const finish = async (extra) => {
       if (done) return;
       done = true;
       clearTimeout(timer);
-      let text = (out + (errOut ? '\n--- STDERR ---\n' + errOut.slice(0, 4000) : '')).trim();
-      if (text.length > 4000) text = text.slice(0, 4000) + '\n…（输出过长已截断）';
+      await Promise.all([out.close(), errOut.close()]);
+      const stdout = out.text();
+      const stderr = errOut.text();
+      let text = stdout + (stderr ? '\n--- STDERR ---\n' + stderr : '');
+      const notes = [out.note('stdout '), errOut.note('stderr ')].filter(Boolean).join('\n');
+      if (notes) text += (text ? '\n' : '') + notes;
       if (!text) text = '（没有输出）' + (extra ? '\n' + extra : '');
+      else if (extra) text += '\n' + extra;
       resolve(text);
     };
-    child.stdout.setEncoding('utf8');
-    child.stderr.setEncoding('utf8');
-    child.stdout.on('data', (c) => { out += c; });
-    child.stderr.on('data', (c) => { errOut += c; });
-    child.on('close', (codeNum) => finish('退出码：' + codeNum));
-    child.on('error', (e) => finish('启动命令失败：' + e.message));
+    child.stdout.on('data', (c) => { out.feed(c); });
+    child.stderr.on('data', (c) => { errOut.feed(c); });
+    child.on('close', (codeNum) => { finish('退出码：' + codeNum); });
+    child.on('error', (e) => { finish('启动命令失败：' + e.message); });
     timer = setTimeout(() => {
-      try { child.kill(); } catch (_) { /* 忽略 */ }
-      finish('（超时 ' + timeoutSec + ' 秒，已终止）');
-    }, timeoutSec * 1000);
+      killTree();
+      finish('（超时 ' + (timeoutMs / 1000) + ' 秒，已终止）');
+    }, timeoutMs);
     if (ctl && typeof ctl.on === 'function') {
       ctl.on(() => {
         if (done) return;
         done = true;
         clearTimeout(timer);
-        try { child.kill(); } catch (err) { /* 忽略 */ }
+        killTree();
         resolve('（已停止）');
       });
     }
@@ -683,47 +785,6 @@ async function executeTool(name, rawArgs, ctx) {
   }
   const permission = ctx.permission;
   const workspace = ctx.workspace;
-  if (name === 'list_directory') {
-    const dir = resolveToolPath(workspace, args.path);
-    if (permission !== 'full' && !withinWorkspace(workspace, dir)) {
-      return '【权限拦截】只能查看工作区里的文件夹：' + workspace;
-    }
-    try {
-      const list = Array.from(fs.readdirSync(dir)).map(String).slice(0, 200);
-      return '文件夹：' + dir + '\n' + (list.length ? list.join('\n') : '（空）');
-    } catch (err) {
-      return '【工具错误】无法读取文件夹：' + dir + '（' + err.message + '）';
-    }
-  }
-  if (name === 'read_file') {
-    const file = resolveToolPath(workspace, args.path);
-    if (permission !== 'full' && !withinWorkspace(workspace, file)) {
-      return '【权限拦截】只能读取工作区里的文件：' + workspace;
-    }
-    try {
-      const max = Math.min(60000, Math.max(1000, Number(args.max_length) || 20000));
-      const text = fs.readFileSync(file, 'utf8');
-      return text.length > max ? text.slice(0, max) + '\n…（内容过长已截断）' : text;
-    } catch (err) {
-      return '【工具错误】无法读取文件：' + file + '（' + err.message + '）';
-    }
-  }
-  if (name === 'write_file') {
-    if (permission === 'readonly') return '【权限拦截】当前权限为仅可查看，不能写文件';
-    const file = resolveToolPath(workspace, args.path);
-    if (permission !== 'full' && !withinWorkspace(workspace, file)) {
-      return '【权限拦截】只能在工作区里写文件：' + workspace;
-    }
-    try {
-      fs.mkdirSync(path.dirname(file), { recursive: true });
-      const content = String(args.content === undefined ? '' : args.content);
-      fs.writeFileSync(file, content, 'utf8');
-      if (ctx.files) ctx.files.set(file, true);   // 记下来，回答结束后附上文件卡片
-      return '已写入：' + file + '（' + content.length + ' 字符）';
-    } catch (err) {
-      return '【工具错误】写入失败：' + err.message;
-    }
-  }
   if (name === 'show_file') {
     const file = resolveToolPath(workspace, args.path);
     if (permission !== 'full' && !withinWorkspace(workspace, file)) {
@@ -739,12 +800,18 @@ async function executeTool(name, rawArgs, ctx) {
     if (ctx.files) ctx.files.set(file, true);
     return '已把文件发给用户：' + file;
   }
-  if (name === 'run_command') {
-    if (permission === 'readonly') return '【权限拦截】当前权限为仅可查看，不能运行命令';
+  if (name === 'terminal') {
     const command = String(args.command || '').trim();
     if (!command) return '【工具错误】缺少 command 参数';
-    const limit = Math.min(120, Math.max(1, Number(args.timeout) || 30));
-    return await runShellCommand(command, workspace, limit, ctx.ctl);
+    if (permission === 'readonly' && !isReadonlyCommand(command)) {
+      return '【权限拦截】当前权限为仅可查看，只能执行 dir / type / findstr 这类查看命令';
+    }
+    const toolsCfg = normalizeToolSettings(ctx.toolSettings);
+    const seconds = Number(args.timeout);
+    const timeoutMs = Number.isFinite(seconds) && seconds > 0
+      ? Math.min(600, Math.max(1, Math.round(seconds))) * 1000
+      : toolsCfg.command_timeout_ms;
+    return await runShellCommand(command, workspace, timeoutMs, toolsCfg.output_limit_bytes, ctx.ctl);
   }
   return '【工具错误】未知工具：' + name;
 }
@@ -796,7 +863,7 @@ function snapshotWorkspace(root) {
   return snap;
 }
 
-// 这一回合AI产出的文件：write_file / show_file 记下的，再加上 run_command 通过重定向或程序生成的
+// 这一回合AI产出的文件：show_file 记下的，再加上 terminal 通过重定向或程序生成的
 // （后一种没法从工具参数里看出来，所以拿回合开始时的快照对比找出来）
 function collectFiles(app, ctx) {
   const found = new Set(ctx.files ? ctx.files.keys() : []);
@@ -846,7 +913,7 @@ function collectFiles(app, ctx) {
   return list;
 }
 
-// 预览 / 下载文件。token 和其它接口一样校验；路径限制与 read_file 相同
+// 预览 / 下载文件。token 和其它接口一样校验；路径限制与 show_file 相同
 function escapeHtml(s) {
   return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 }
@@ -1064,7 +1131,7 @@ async function handleChat(app, req, res) {
     role: 'system',
     content: buildSystemPrompt(app, permission, workspace),
   }].concat(history);
-  const tools = buildTools(permission, workspace);
+  const tools = buildTools(permission, workspace, app.config.tools);
   const ctl = makeAbort();
   res.on('close', () => {
     if (!res.writableFinished) ctl.abort();   // 页面点了【停止生成】或被关掉
@@ -1076,6 +1143,7 @@ async function handleChat(app, req, res) {
     ctl: ctl,
     files: new Map(),
     snapshot: snapshotWorkspace(workspace),
+    toolSettings: app.config.tools,
   };
   let finalText = '';
   let failed = false;
@@ -1346,6 +1414,9 @@ async function handlePostConfig(app, req, res) {
     app.config.current_provider = first ? first.name : '';
     app.config.current_model = first ? (first.models[0] || '') : '';
   }
+  if (body.tools && typeof body.tools === 'object') {
+    app.config.tools = normalizeToolSettings(Object.assign({}, app.config.tools, body.tools));
+  }
   saveConfig(app);
   sendJson(res, 200, publicConfig(app));
 }
@@ -1500,8 +1571,14 @@ function start(options) {
   const server = http.createServer((req, res) => {
     res.on('error', () => {});
     handle(app, req, res).catch((err) => {
+      console.error('[请求失败] ' + req.method + ' ' + req.url + '：'
+        + (err && err.stack ? err.stack : String(err)));
       if (res.headersSent) {
         try {
+          // 已经开始推流：补一条 error 事件再断开，页面才不会只显示“连接中断了”
+          if (String(res.getHeader('Content-Type') || '').startsWith('text/event-stream')) {
+            res.write('data: ' + JSON.stringify({ type: 'error', text: '出错：' + shortErr(err) }) + '\n\n');
+          }
           res.end();
         } catch (e) {
           // 连接已断开
