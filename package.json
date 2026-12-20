@@ -1,8 +1,34 @@
 {
   "name": "ai_terminal",
-  "version": "0.1.3",
+  "version": "0.1.4",
   "description": "本地网页终端 + AI 聊天助手（OpenAI 兼容接口）",
   "main": "server.js",
-  "scripts": { "start": "node server.js" },
-  "engines": { "node": ">=18" }
+  "bin": "./server.js",
+  "scripts": {
+    "start": "node server.js",
+    "test": "node tools/test_guard.js && node tools/test_e2e_perm.js"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "pkg": {
+    "assets": [
+      "public/**/*",
+      "prompt.txt",
+      "guard.js",
+      "lib/**/*"
+    ],
+    "scripts": [
+      "server.js",
+      "guard.js",
+      "lib/**/*.js"
+    ],
+    "ignore": [
+      "tools/**/*",
+      "sessions.json",
+      "ai_gui_config.json",
+      "*.zip",
+      "saved_code/**/*"
+    ]
+  }
 }

@@ -1,5 +1,17 @@
 # 变更记录
 
+## 0.1.4 — 2026-12-20
+- workspace 档的写入守卫重写为 `guard.js`（零依赖、可在 unittest 里直接 require）：判定不再按「命令里出现绝对路径」的字符串比对，而是把每条命令的**写目标还原成真实绝对路径**再比对工作区——展开 `%变量%`（`%TEMP%`、自定义变量、`%%` 转义）、按同一行里的 `cd`/`chdir`/`pushd` 推进当前目录、用 `fs.realpath` 解开 junction 与符号链接（对尚未创建的目标取其已存在祖先再拼回尾部）。
+- 新守卫修掉旧实现的四个洞：`echo x > %TEMP%\a.txt` 因变量无法展开被放行；`cd .. & echo x > a.txt` 与 `cd /d C:\ & …` 绕过相对路径判断；`powershell -Command "Set-Content -Path C:\…"` 整段被引号包住时抓不到目标；`mklink /J`、`subst` 这类会改变路径含义的命令完全没有检查（现在整条拒绝）。
+- 旧实现「命中写意图 + 含 `..\` 就整条拒绝」的粗暴规则改为按实际落点判断：`dir C:\ /b > list.txt`、`copy a.txt b.txt`、`del /s /q sub`、`cd sub & echo y.txt` 这类完全落在工作区内的写法不再被误拦。
+- `curl -o/--output`、`certutil -urlcache`、`bitsadmin /transfer` 的保存路径单独解析；不带输出参数的 `curl`、`certutil -hashfile`、`bitsadmin /list` 视为只读放行。
+- 新增 `tools/test_guard.js`：零依赖断言脚本，覆盖 44 条放行/拒绝用例（含 junction 逃逸、变量展开、大小写与引号路径、嵌套宿主、无空格重定向），`node tools/test_guard.js` 直接跑。
+- 修复守卫一处重定向漏判：`>` 紧贴前一个参数（`echo hi>C:\x.txt`、`echo hi>..\esc.txt`）时旧分词抓不到重定向目标，会被当成无写意图放行；现在对未加引号的词按第一个 `>` 截断再解析。
+- 新增 `tools/test_e2e_perm.js`：端到端权限验证。进程内启动 server.js 并接一个假上游（返回 terminal tool_call 的 SSE），断言 `/api/chat → terminal 工具 → guard 拦截` 整条链路，10 条用例全绿（workspace / readonly / full 三档；请求需带 `x-token`）。
+- server.js 删掉旧的 `hasWriteIntent` / `extractAbsPaths` / `isPathInsideWorkspace` / `WRITE_KEYWORDS` 死代码，`buildSystemPrompt` 里 workspace 档的说明同步更新。
+- **AppContainer 沙箱默认禁用**：实验确认 `cmd` 起在 AppContainer 下会丢失目录枚举能力（`dir` 一律 Access denied，授权目录也一样），不适合做终端的默认执行环境。`lib/sandbox.js` 连同 `tools/acbox.*` / `tools/ac_probe*.ps1` 作为实验记录保留，`server.js` 只有 `AITERMINAL_SANDBOX=1` 时才尝试调用；**日常写入隔离完全由 `guard.js` 承担**（它本身就是完整可用的拦截层，不依赖内核沙箱），这是现在的默认行为。
+- 沙箱（实验性、需 `AITERMINAL_SANDBOX=1` 显式开启）落地需要三项环境前提，`-i` 会自动补齐：工作区给包 SID `(OI)(CI)F`、盘根给 `(RX)`、工作区强制标签设为 **Low**。开启后仍有目录枚举限制，只用于验证内核隔离可行性，不建议日常使用。
+
 ## 0.1.3 — 2026-12-20
 - 开源版不预置任何供应商与密钥：全新环境首次打开没有任何供应商，请在「设置 → 模型」里新增供应商，填入自己的接口地址与 API Key
 - 左侧栏拆成「会话 / 终端」两页：终端页是一个常驻的 cmd 会话，命令回车即发、输出经 SSE 实时回来；↑↓ 翻历史、Ctrl+L 清屏、右上 ↻ 重启、清空本页
