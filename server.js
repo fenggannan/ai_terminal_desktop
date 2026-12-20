@@ -11,6 +11,8 @@ const os = require('os');
 const crypto = require('crypto');
 const { spawn, spawnSync } = require('child_process');
 
+const I18N = require('./public/i18n.js');   // 界面语言字典（与前端共用）
+
 const ROOT = __dirname;                  // ai_web 目录
 const PROJECT_DIR = path.dirname(ROOT);  // 上一层目录：ai_gui.pyw 和配置文件都在这里
 const PUBLIC_DIR = path.join(ROOT, 'public');
@@ -101,6 +103,20 @@ function normalizeToolSettings(t) {
   };
 }
 
+// 通用设置：语言 / 外观 / 会话字号（在主界面“设置 → 通用”里改，存进 ai_gui_config.json）
+const DEFAULT_UI_SETTINGS = { language: 'zh-CN', theme: 'dark', font_size: 15 };
+function normalizeUiSettings(u) {
+  u = (u && typeof u === 'object') ? u : {};
+  const size = Number(u.font_size);
+  return {
+    language: I18N.norm(u.language),
+    theme: ['light', 'dark', 'system'].includes(u.theme) ? u.theme : DEFAULT_UI_SETTINGS.theme,
+    font_size: Number.isFinite(size)
+      ? Math.min(20, Math.max(12, Math.round(size)))
+      : DEFAULT_UI_SETTINGS.font_size,
+  };
+}
+
 function normProvider(p) {
   p = p || {};
   return {
@@ -171,6 +187,7 @@ function loadConfig(app) {
         workspace: current,
         workspaces: workspaces,
         tools: normalizeToolSettings(data.tools),
+        ui: normalizeUiSettings(data.ui),
       };
       return;
     }
@@ -192,6 +209,7 @@ function loadConfig(app) {
       workspace: PROJECT_DIR,
       workspaces: [PROJECT_DIR],
       tools: normalizeToolSettings(null),
+      ui: normalizeUiSettings(null),
     };
     saveConfig(app);
     return;
@@ -204,6 +222,7 @@ function loadConfig(app) {
     workspace: PROJECT_DIR,
     workspaces: [PROJECT_DIR],
     tools: normalizeToolSettings(null),
+    ui: normalizeUiSettings(null),
   };
   saveConfig(app);
 }
@@ -228,6 +247,7 @@ function publicConfig(app) {
     workspace: app.config.workspace,
     workspaces: (app.config.workspaces || []).map(workspaceEntry),
     tools: normalizeToolSettings(app.config.tools),
+    ui: normalizeUiSettings(app.config.ui),
     providers: app.config.providers.map((p, index) => ({
       name: p.name,
       base: p.base,
@@ -832,6 +852,299 @@ function runShellCommand(command, cwd, timeoutMs, limitBytes, ctl) {
       });
     }
   });
+}
+
+// ==================== 左侧栏内嵌终端（持久 cmd 进程） ====================
+// 和 terminal 工具的区别：这里是一条长期存在的 shell，用户自己在左侧栏里敲命令，
+// cd 会真的改变后续命令的目录，输出按行解码后通过 SSE 推给页面。
+// 因为不是真 TTY，靠三条标记行切分“一条命令结束”：错误码、当前目录、结束标记。
+const TERM_EL = '__AITERM_EL__';
+const TERM_CWD = '__AITERM_CWD__';
+const TERM_DONE = '__AITERM_DONE__';
+// 非交互模式下 cmd 每次读命令前会先打提示符，可能和标记行粘在同一行里。
+// 用 `prompt $s` 把提示符压成一个空格（$s 就是空格转义），标记再用 contains 判断，
+// 这样不管提示符有没有漏进来都能干净地切分命令。
+const TERM_PROMPT = '$s';
+
+function termStrip(raw) {
+  return String(raw).replace(/^\s+/, '');
+}
+
+// Node 只有 GBK 解码器（TextDecoder），没有编码器。
+// 把全部合法双字节组合反推成一张「字符 → 两字节」表，输入中文命令时才能按 GBK 写进 cmd。
+let gbkEncodeTable = null;
+function buildGbkEncodeTable() {
+  const map = new Map();
+  const dec = new TextDecoder('gbk');
+  const pair = new Uint8Array(2);
+  for (let hi = 0x81; hi <= 0xfe; hi += 1) {
+    for (let lo = 0x40; lo <= 0xfe; lo += 1) {
+      if (lo === 0x7f) continue;
+      pair[0] = hi;
+      pair[1] = lo;
+      let ch = '';
+      try {
+        ch = dec.decode(pair);
+      } catch (err) {
+        continue;
+      }
+      if (!ch || ch.length !== 1 || ch === '\uFFFD' || map.has(ch)) continue;
+      map.set(ch, (hi << 8) | lo);
+    }
+  }
+  return map;
+}
+
+function encodeGbk(text) {
+  const s = String(text);
+  let pureAscii = true;
+  for (let i = 0; i < s.length; i += 1) {
+    if (s.charCodeAt(i) > 0x7f) {
+      pureAscii = false;
+      break;
+    }
+  }
+  if (pureAscii) return Buffer.from(s, 'latin1');
+  if (!gbkEncodeTable) gbkEncodeTable = buildGbkEncodeTable();
+  const out = Buffer.allocUnsafe(s.length * 2);
+  let n = 0;
+  for (const ch of s) {
+    const code = ch.codePointAt(0);
+    if (code < 0x80) {
+      out[n] = code;
+      n += 1;
+      continue;
+    }
+    const pair = gbkEncodeTable.get(ch);
+    if (pair === undefined) {
+      out[n] = 0x3f;   // 转不出来就用 '?'，至少不会把命令行写坏
+      n += 1;
+      continue;
+    }
+    out[n] = pair >> 8;
+    out[n + 1] = pair & 0xff;
+    n += 2;
+  }
+  return out.subarray(0, n);
+}
+
+function termState(app) {
+  if (!app.term) {
+    app.term = {
+      proc: null,
+      buf: Buffer.alloc(0),
+      clients: new Set(),
+      cwd: '',
+      exitCode: 0,
+      busy: false,
+    };
+  }
+  return app.term;
+}
+
+function termPush(app, ev) {
+  const t = termState(app);
+  const line = 'data: ' + JSON.stringify(ev) + '\n\n';
+  for (const res of Array.from(t.clients)) {
+    if (res.writableEnded || res.destroyed) {
+      t.clients.delete(res);
+      continue;
+    }
+    try {
+      res.write(line);
+    } catch (err) {
+      t.clients.delete(res);
+    }
+  }
+}
+
+function termDefaultCwd(app) {
+  const want = app.config && app.config.workspace;
+  return want && isDirPath(want) ? want : PROJECT_DIR;
+}
+
+function termStop(app) {
+  const t = termState(app);
+  const child = t.proc;
+  t.proc = null;
+  t.busy = false;
+  if (!child) return;
+  try {
+    spawnSync('taskkill', ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
+  } catch (err) {
+    try { child.kill(); } catch (err2) { /* 已经退出 */ }
+  }
+}
+
+function termStart(app, cwd) {
+  termStop(app);
+  const t = termState(app);
+  let dir = String(cwd || t.cwd || termDefaultCwd(app));
+  if (!isDirPath(dir)) dir = termDefaultCwd(app);
+  t.buf = Buffer.alloc(0);
+  t.cwd = dir;
+  t.exitCode = 0;
+  let child;
+  try {
+    child = spawn('cmd.exe', ['/Q'], {
+      cwd: dir,
+      windowsHide: true,
+      env: Object.assign({}, process.env, { PROMPT: '' }),
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+  } catch (err) {
+    termPush(app, { type: 'out', text: '【无法启动 shell】' + String(err.message) + '\n' });
+    return false;
+  }
+  t.proc = child;
+  child.stdout.on('data', (chunk) => termFeed(app, chunk));
+  child.stderr.on('data', (chunk) => termFeed(app, chunk));
+  child.on('error', (err) => {
+    termPush(app, { type: 'out', text: '【shell 出错】' + String(err.message) + '\n' });
+  });
+  child.on('close', (code) => {
+    t.proc = null;
+    t.busy = false;
+    termPush(app, { type: 'exit', code: code === null ? -1 : code });
+  });
+  // 关回显 + 把提示符压成一个空格，后面才能干净地按标记行切分每一条命令。
+  // 代码页保持系统默认（936）：实测 chcp 65001 下 cmd 从管道读中文命令会卡进 "More?" 然后退出。
+  // 写命令时再用 GBK 编码（见 encodeGbk），中文路径和中文参数才认得出来。
+  try {
+    child.stdin.write('@echo off\r\n');
+    child.stdin.write('prompt ' + TERM_PROMPT + '\r\n');
+    // 横幅之后 cmd 会先打一个默认提示符且不带换行，会和第一条命令的输出粘在一起，
+    // 这里先补一个换行把它冲掉
+    child.stdin.write('echo.\r\n');
+  } catch (err) {
+    // 启动阶段写不进去，后面的 input 会报错
+  }
+  termPush(app, { type: 'start', cwd: dir, pid: child.pid });
+  return true;
+}
+
+// 按 0x0A 切行再解码：GBK 双字节字符的尾字节不会是 0x0A，逐行解码不会把汉字劈开
+function termFeed(app, chunk) {
+  const t = termState(app);
+  t.buf = Buffer.concat([t.buf, chunk]);
+  let idx;
+  while ((idx = t.buf.indexOf(0x0a)) >= 0) {
+    const lineBuf = t.buf.slice(0, idx + 1);
+    t.buf = t.buf.slice(idx + 1);
+    termLine(app, decodeBuffer(lineBuf).replace(/\r?\n$/, ''));
+  }
+  // 单行超长（没有换行的进度条之类）兜底，避免缓冲无限涨
+  if (t.buf.length > 262144) {
+    termPush(app, { type: 'out', text: decodeBuffer(t.buf) });
+    t.buf = Buffer.alloc(0);
+  }
+}
+
+function termLine(app, raw) {
+  const t = termState(app);
+  const text = String(raw).replace(/\r$/, '');
+  const line = termStrip(text);
+  const iEl = line.indexOf(TERM_EL);
+  const iCwd = line.indexOf(TERM_CWD);
+  const iDone = line.indexOf(TERM_DONE);
+  if (iEl >= 0) {
+    const m = /^-?\d+/.exec(line.slice(iEl + TERM_EL.length).trim());
+    t.exitCode = m ? Number(m[0]) : 0;
+    return;
+  }
+  if (iCwd >= 0) {
+    const dir = line.slice(iCwd + TERM_CWD.length).trim();
+    if (dir && isDirPath(dir)) t.cwd = dir;
+    termPush(app, { type: 'cwd', cwd: t.cwd });
+    return;
+  }
+  if (iDone >= 0) {
+    t.busy = false;
+    termPush(app, { type: 'end', code: t.exitCode });
+    return;
+  }
+  termPush(app, { type: 'out', text: line + '\n' });
+}
+
+function termInput(app, line) {
+  const t = termState(app);
+  if (!t.proc) termStart(app);
+  if (!t.proc) return false;
+  const text = String(line === undefined || line === null ? '' : line);
+  t.busy = true;
+  try {
+    t.proc.stdin.write(encodeGbk(text + '\r\n'));
+    t.proc.stdin.write('echo ' + TERM_EL + '%errorlevel%\r\n');
+    t.proc.stdin.write('echo ' + TERM_CWD + '%CD%\r\n');
+    t.proc.stdin.write('echo ' + TERM_DONE + '\r\n');
+  } catch (err) {
+    t.busy = false;
+    termPush(app, { type: 'out', text: '【写入失败】' + String(err.message) + '\n' });
+    return false;
+  }
+  return true;
+}
+
+function termCloseAll(app) {
+  const t = termState(app);
+  for (const res of Array.from(t.clients)) {
+    try { res.end(); } catch (err) { /* 已断开 */ }
+  }
+  t.clients.clear();
+  termStop(app);
+}
+
+function openTermEvents(app, req, res) {
+  const t = termState(app);
+  res.writeHead(200, SSE_HEADERS);
+  res.write(': connected\n\n');
+  t.clients.add(res);
+  if (!t.proc) termStart(app);
+  termPush(app, { type: 'ready', cwd: t.cwd });
+  const ping = setInterval(() => {
+    if (res.writableEnded || res.destroyed) return;
+    try {
+      res.write(': ping\n\n');
+    } catch (err) {
+      // 连接已断开
+    }
+  }, 25000);
+  app.timers.add(ping);
+  const cleanup = () => {
+    clearInterval(ping);
+    app.timers.delete(ping);
+    t.clients.delete(res);
+  };
+  res.on('close', cleanup);
+  res.on('error', cleanup);
+}
+
+async function handleTerm(app, req, res, url) {
+  const t = termState(app);
+  if (req.method === 'GET') return openTermEvents(app, req, res);
+  const body = await readJson(req);
+  const action = String(body.action || url.searchParams.get('action') || '');
+  if (action === 'input') {
+    const line = String(body.line || '');
+    if (line.length > 8000) return sendJson(res, 400, { error: '命令太长' });
+    termInput(app, line);
+    return sendJson(res, 200, { ok: true, cwd: t.cwd });
+  }
+  if (action === 'restart') {
+    termStart(app, body.cwd || t.cwd);
+    return sendJson(res, 200, { ok: true, cwd: t.cwd });
+  }
+  if (action === 'stop') {
+    termStop(app);
+    return sendJson(res, 200, { ok: true });
+  }
+  if (action === 'cwd') {
+    const dir = String(body.cwd || '');
+    if (!dir || !isDirPath(dir)) return sendJson(res, 400, { error: '目录不存在' });
+    termStart(app, dir);
+    return sendJson(res, 200, { ok: true, cwd: t.cwd });
+  }
+  return sendJson(res, 400, { error: '未知操作' });
 }
 
 async function executeTool(name, rawArgs, ctx) {
@@ -1483,6 +1796,9 @@ async function handlePostConfig(app, req, res) {
   if (body.tools && typeof body.tools === 'object') {
     app.config.tools = normalizeToolSettings(Object.assign({}, app.config.tools, body.tools));
   }
+  if (body.ui && typeof body.ui === 'object') {
+    app.config.ui = normalizeUiSettings(Object.assign({}, app.config.ui, body.ui));
+  }
   saveConfig(app);
   sendJson(res, 200, publicConfig(app));
 }
@@ -1597,6 +1913,7 @@ async function handle(app, req, res) {
   if (req.method === 'POST' && pathname === '/api/session_delete') return handleSessionDel(app, req, res);
   if (req.method === 'POST' && pathname === '/api/workspace') return handleWorkspace(app, req, res);
   if (req.method === 'POST' && pathname === '/api/workspace_remove') return handleWorkspaceRemove(app, req, res);
+  if (pathname === '/api/term') return handleTerm(app, req, res, url);
   sendJson(res, 404, { error: '接口不存在' });
 }
 
@@ -1622,7 +1939,7 @@ function start(options) {
   }, options || {});
   const app = {
     opt: opt,
-    config: { current_provider: '', current_model: '', providers: [], permission: 'workspace', workspace: PROJECT_DIR, workspaces: [PROJECT_DIR] },
+    config: { current_provider: '', current_model: '', providers: [], permission: 'workspace', workspace: PROJECT_DIR, workspaces: [PROJECT_DIR], ui: Object.assign({}, DEFAULT_UI_SETTINGS) },
     sessions: [],        // 工作区里的会话（聊天记录）
     events: new Set(),   // 已连上来的页面通知通道
     timers: new Set(),
@@ -1677,6 +1994,7 @@ function start(options) {
         app.close = () => new Promise((done) => {
           const fallback = setTimeout(done, 2000);
           for (const t of app.timers) clearInterval(t);
+          termCloseAll(app);
           for (const client of app.events) {
             try {
               client.end();

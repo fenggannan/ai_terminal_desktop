@@ -1,0 +1,19 @@
+{
+  "current_provider": "",
+  "current_model": "",
+  "providers": [],
+  "permission": "workspace",
+  "workspace": "D:\\Users\\WinCT\\桌面\\python\\AIdsh\\ai_terminal_desktop\\wenjianjia",
+  "workspaces": [
+    "D:\\Users\\WinCT\\桌面\\python\\AIdsh\\ai_terminal_desktop\\wenjianjia"
+  ],
+  "tools": {
+    "command_timeout_ms": 120000,
+    "output_limit_bytes": 120000
+  },
+  "ui": {
+    "language": "zh-CN",
+    "theme": "dark",
+    "font_size": 15
+  }
+}

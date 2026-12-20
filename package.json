@@ -1,6 +1,6 @@
-﻿{
+{
   "name": "ai_terminal",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "description": "本地网页终端 + AI 聊天助手（OpenAI 兼容接口）",
   "main": "server.js",
   "scripts": { "start": "node server.js" },
